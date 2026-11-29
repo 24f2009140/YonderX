@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Secrets & local config
+backend/.env
+yonderx_agent.json
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+yonderx_agent.log
+
+# Flask / migrations (keep structure, not generated files)
+backend/app/migrations/versions/
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp

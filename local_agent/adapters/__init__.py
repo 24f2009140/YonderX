@@ -1,0 +1,1 @@
+"""Make adapters a package."""
