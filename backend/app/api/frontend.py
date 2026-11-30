@@ -7,7 +7,7 @@ frontend_bp = Blueprint('frontend', __name__)
 @frontend_bp.route('/', defaults={'path': ''})
 @frontend_bp.route('/<path:path>')
 def catch_all(path):
-    static_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'frontend', 'templates')
+    static_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'frontend', 'templates')
     index_path = os.path.join(static_dir, 'index.html')
     if os.path.exists(index_path):
         with open(index_path, 'r', encoding='utf-8') as f:

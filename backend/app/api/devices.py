@@ -2,7 +2,7 @@ from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from werkzeug.security import generate_password_hash, check_password_hash
 from app import db
-from app.models import Device, WorkspaceRoot
+from app.models import Device, WorkspaceRoot, DeviceQuota
 from app.core.notifications import emit_notification
 from datetime import datetime, timezone, timedelta
 import uuid, secrets, hashlib, string, random
@@ -206,5 +206,80 @@ def agent_heartbeat():
     device.last_heartbeat = datetime.now(timezone.utc)
     if data.get('agent_version'):
         device.agent_version = data['agent_version']
+    commands = list(device.pending_commands or [])
+    device.pending_commands = []
+    db.session.commit()
+    return jsonify({'ok': True, 'commands': commands}), 200
+
+
+@devices_bp.route('/<device_id>/quota', methods=['GET'])
+@jwt_required()
+def get_device_quota(device_id):
+    user_id = get_jwt_identity()
+    device = _require_device(device_id, user_id)
+    if not device:
+        return jsonify({'error': 'Device not found'}), 404
+    provider = request.args.get('provider', 'antigravity')
+    quota = DeviceQuota.query.filter_by(device_id=device_id, provider=provider).first()
+    if not quota:
+        return jsonify({
+            'device_id': device_id,
+            'provider': provider,
+            'groups': [],
+            'credits_data': None,
+            'credits_error': None,
+            'retrieval_error': 'No quota data retrieved yet. Click Refresh while device is online.',
+            'refreshed_at': None,
+            'freshness': 'unavailable' if device.status == 'online' else 'stale',
+            'device_status': device.status,
+        }), 200
+    return jsonify(quota.to_dict(device.status)), 200
+
+
+@devices_bp.route('/<device_id>/quota/refresh', methods=['POST'])
+@jwt_required()
+def request_quota_refresh(device_id):
+    user_id = get_jwt_identity()
+    device = _require_device(device_id, user_id)
+    if not device:
+        return jsonify({'error': 'Device not found'}), 404
+    if device.status != 'online':
+        return jsonify({'error': 'Device is offline. Cannot refresh quota while offline.'}), 409
+    cmds = list(device.pending_commands or [])
+    if 'refresh_quota' not in cmds:
+        cmds.append('refresh_quota')
+        device.pending_commands = cmds
+        db.session.commit()
+    return jsonify({'ok': True, 'message': 'Quota refresh requested'}), 202
+
+
+@devices_bp.route('/agent/quota', methods=['POST'])
+def agent_report_quota():
+    """Called by the Local Agent to report Antigravity quota and credits."""
+    auth = request.headers.get('X-Device-Token', '')
+    device_id = request.headers.get('X-Device-ID', '')
+    if not auth or not device_id:
+        return jsonify({'error': 'Missing auth headers'}), 401
+
+    device = db.session.get(Device, device_id)
+    if not device or device.is_revoked or not device.is_paired or device.token_hash != _hash_token(auth):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json(silent=True) or {}
+    provider = (data.get('provider') or 'antigravity').strip()
+
+    quota = DeviceQuota.query.filter_by(device_id=device_id, provider=provider).first()
+    if not quota:
+        quota = DeviceQuota(device_id=device_id, provider=provider)
+        db.session.add(quota)
+
+    quota.account_identity = data.get('account_identity')
+    if 'groups' in data and data['groups'] is not None:
+        quota.groups = data['groups']
+    if 'credits_data' in data:
+        quota.credits_data = data['credits_data']
+    quota.credits_error = data.get('credits_error')
+    quota.retrieval_error = data.get('retrieval_error')
+    quota.refreshed_at = datetime.now(timezone.utc)
     db.session.commit()
     return jsonify({'ok': True}), 200

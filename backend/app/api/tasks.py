@@ -52,6 +52,7 @@ def create_task():
     agent_id = data.get('selected_agent_id')
     mode = (data.get('execution_mode') or 'plan').lower()
     model = (data.get('selected_model') or '').strip()
+    effort = (data.get('selected_effort') or '').strip() or None
 
     if not title:
         return jsonify({'error': 'Title required'}), 400
@@ -72,6 +73,11 @@ def create_task():
     agent = db.session.get(DeviceAgent, agent_id)
     if not agent or agent.device_id != device_id or not agent.is_registered:
         return jsonify({'error': 'Agent not registered on this device'}), 400
+
+    if effort:
+        supported_efforts = agent.supported_efforts or []
+        if supported_efforts and effort not in supported_efforts:
+            return jsonify({'error': f'Unsupported effort "{effort}". Supported: {supported_efforts}'}), 400
 
     queue_when_offline = bool(data.get('queue_when_offline', False))
     is_online = device.status == 'online'
@@ -96,6 +102,7 @@ def create_task():
         project_location_id=location_id,
         selected_agent_id=agent_id,
         selected_model=model or None,
+        selected_effort=effort,
         execution_mode=mode,
         queue_when_offline=queue_when_offline,
     )
@@ -194,6 +201,7 @@ def agent_claim_task(task_id):
         device_id=device.id,
         agent_provider=task.selected_agent.provider if task.selected_agent else '',
         model=task.selected_model,
+        effort=task.selected_effort,
         execution_mode=task.execution_mode,
         working_directory=task.project_location.absolute_path if task.project_location else '',
         status='CLAIMED',

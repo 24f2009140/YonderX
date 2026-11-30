@@ -45,6 +45,7 @@ class Device(db.Model):
     is_paired = db.Column(db.Boolean, default=False)
     last_heartbeat = db.Column(db.DateTime, nullable=True)
     is_revoked = db.Column(db.Boolean, default=False)
+    pending_commands = db.Column(db.JSON, default=list)  # e.g. ['refresh_models', 'refresh_quota']
     created_at = db.Column(db.DateTime, default=utcnow)
 
     project_locations = db.relationship('ProjectLocation', backref='device', lazy='dynamic', cascade='all, delete-orphan')
@@ -155,6 +156,9 @@ class DeviceAgent(db.Model):
     is_registered = db.Column(db.Boolean, default=False)
     capabilities = db.Column(db.JSON)      # list of supported modes
     supported_models = db.Column(db.JSON)  # list of {id, name}
+    supported_efforts = db.Column(db.JSON) # list of supported --effort values, e.g. ['low','medium','high','xhigh','max']
+    models_refreshed_at = db.Column(db.DateTime, nullable=True)
+    models_error = db.Column(db.Text, nullable=True)
     config_metadata = db.Column(db.JSON)
     created_at = db.Column(db.DateTime, default=utcnow)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
@@ -171,6 +175,9 @@ class DeviceAgent(db.Model):
             'is_registered': self.is_registered,
             'capabilities': self.capabilities,
             'supported_models': self.supported_models,
+            'supported_efforts': self.supported_efforts or [],
+            'models_refreshed_at': self.models_refreshed_at.isoformat() if self.models_refreshed_at else None,
+            'models_error': self.models_error,
         }
 
 
@@ -189,6 +196,7 @@ class Task(db.Model):
     project_location_id = db.Column(db.String(36), db.ForeignKey('project_locations.id'), nullable=False)
     selected_agent_id = db.Column(db.String(36), db.ForeignKey('device_agents.id'), nullable=False)
     selected_model = db.Column(db.String(128))
+    selected_effort = db.Column(db.String(32), nullable=True)
     execution_mode = db.Column(db.String(32), nullable=False)  # plan, approval, execute
     queue_when_offline = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=utcnow, index=True)
@@ -211,6 +219,7 @@ class Task(db.Model):
             'project_location_id': self.project_location_id,
             'selected_agent_id': self.selected_agent_id,
             'selected_model': self.selected_model,
+            'selected_effort': self.selected_effort,
             'execution_mode': self.execution_mode,
             'queue_when_offline': self.queue_when_offline,
             'created_at': self.created_at.isoformat() if self.created_at else None,
@@ -228,6 +237,7 @@ class TaskExecution(db.Model):
     agent_provider = db.Column(db.String(64))
     agent_version = db.Column(db.String(64))
     model = db.Column(db.String(128))
+    effort = db.Column(db.String(32), nullable=True)
     execution_mode = db.Column(db.String(32))
     working_directory = db.Column(db.String(1024))
     git_branch = db.Column(db.String(256))
@@ -250,6 +260,7 @@ class TaskExecution(db.Model):
             'agent_provider': self.agent_provider,
             'agent_version': self.agent_version,
             'model': self.model,
+            'effort': self.effort,
             'execution_mode': self.execution_mode,
             'working_directory': self.working_directory,
             'git_branch': self.git_branch,
@@ -316,4 +327,47 @@ class Notification(db.Model):
             'task_id': self.task_id,
             'is_read': self.is_read,
             'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class DeviceQuota(db.Model):
+    __tablename__ = 'device_quotas'
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    device_id = db.Column(db.String(36), db.ForeignKey('devices.id'), nullable=False, index=True)
+    provider = db.Column(db.String(64), nullable=False, default='antigravity')
+    account_identity = db.Column(db.String(256), nullable=True)
+    # groups: list of quota pools returned by CLI:
+    # [{name, description, buckets: [{id, name, description, window, remaining_fraction, reset_time, disabled}]}]
+    groups = db.Column(db.JSON, nullable=True)
+    credits_data = db.Column(db.JSON, nullable=True)
+    credits_error = db.Column(db.Text, nullable=True)
+    retrieval_error = db.Column(db.Text, nullable=True)
+    refreshed_at = db.Column(db.DateTime, nullable=True)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
+
+    device = db.relationship('Device', backref=db.backref('quotas', lazy='dynamic', cascade='all, delete-orphan'))
+
+    def freshness(self, device_status: str) -> str:
+        if device_status != 'online':
+            return 'stale'
+        if self.retrieval_error and not self.groups:
+            return 'error'
+        if not self.refreshed_at:
+            return 'unavailable'
+        age_sec = (utcnow() - self.refreshed_at.replace(tzinfo=timezone.utc)).total_seconds()
+        return 'live' if age_sec <= 900 else 'cached'
+
+    def to_dict(self, device_status: str = 'offline'):
+        return {
+            'id': self.id,
+            'device_id': self.device_id,
+            'provider': self.provider,
+            'account_identity': self.account_identity,
+            'groups': self.groups or [],
+            'credits_data': self.credits_data,
+            'credits_error': self.credits_error,
+            'retrieval_error': self.retrieval_error,
+            'refreshed_at': self.refreshed_at.isoformat() if self.refreshed_at else None,
+            'freshness': self.freshness(device_status),
+            'device_status': device_status,
         }

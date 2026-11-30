@@ -27,6 +27,23 @@ def agents_by_device(device_id):
     return jsonify([a.to_dict() for a in q.all()]), 200
 
 
+@agents_bp.route('/by-device/<device_id>/refresh', methods=['POST'])
+@jwt_required()
+def refresh_device_agents(device_id):
+    user_id = get_jwt_identity()
+    device = _require_device(device_id, user_id)
+    if not device:
+        return jsonify({'error': 'Device not found'}), 404
+    if device.status != 'online':
+        return jsonify({'error': 'Device is offline. Cannot refresh models while offline.'}), 409
+    cmds = list(device.pending_commands or [])
+    if 'refresh_models' not in cmds:
+        cmds.append('refresh_models')
+        device.pending_commands = cmds
+        db.session.commit()
+    return jsonify({'ok': True, 'message': 'Model refresh requested'}), 202
+
+
 @agents_bp.route('/<agent_id>/register', methods=['POST'])
 @jwt_required()
 def register_agent(agent_id):
@@ -75,6 +92,9 @@ def agent_report():
     data = request.get_json(silent=True) or {}
     agents_data = data.get('agents', [])
 
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+
     for a in agents_data:
         provider = (a.get('provider') or '').strip()
         if not provider:
@@ -85,7 +105,12 @@ def agent_report():
             existing.version = a.get('version', existing.version)
             existing.is_detected = True
             existing.capabilities = a.get('capabilities', existing.capabilities)
-            existing.supported_models = a.get('supported_models', existing.supported_models)
+            if a.get('supported_models') is not None:
+                existing.supported_models = a.get('supported_models')
+            if a.get('supported_efforts') is not None:
+                existing.supported_efforts = a.get('supported_efforts')
+            existing.models_refreshed_at = now
+            existing.models_error = a.get('models_error')
             existing.display_name = a.get('display_name', existing.display_name)
         else:
             agent = DeviceAgent(
@@ -98,6 +123,9 @@ def agent_report():
                 is_registered=False,
                 capabilities=a.get('capabilities', ['plan', 'approval', 'execute']),
                 supported_models=a.get('supported_models', []),
+                supported_efforts=a.get('supported_efforts', []),
+                models_refreshed_at=now,
+                models_error=a.get('models_error'),
             )
             db.session.add(agent)
 
