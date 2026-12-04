@@ -7,6 +7,15 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
+def ts(dt):
+    """Serialize a datetime as UTC ISO-8601 (with +00:00) so JS parses it as UTC, not local time."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 class User(db.Model):
     __tablename__ = 'users'
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -26,7 +35,7 @@ class User(db.Model):
             'id': self.id,
             'username': self.username,
             'email': self.email,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'created_at': ts(self.created_at),
         }
 
 
@@ -75,9 +84,9 @@ class Device(db.Model):
             'agent_version': self.agent_version,
             'is_paired': self.is_paired,
             'is_revoked': self.is_revoked,
-            'last_heartbeat': self.last_heartbeat.isoformat() if self.last_heartbeat else None,
+            'last_heartbeat': ts(self.last_heartbeat),
             'status': self.status,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'created_at': ts(self.created_at),
         }
 
 
@@ -115,7 +124,7 @@ class Project(db.Model):
             'id': self.id,
             'name': self.name,
             'description': self.description,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'created_at': ts(self.created_at),
         }
 
 
@@ -138,7 +147,7 @@ class ProjectLocation(db.Model):
             'device_id': self.device_id,
             'absolute_path': self.absolute_path,
             'is_git_repo': self.is_git_repo,
-            'last_verified_at': self.last_verified_at.isoformat() if self.last_verified_at else None,
+            'last_verified_at': ts(self.last_verified_at),
             'path_status': self.path_status,
             'project_name': self.project.name if self.project else None,
         }
@@ -176,7 +185,7 @@ class DeviceAgent(db.Model):
             'capabilities': self.capabilities,
             'supported_models': self.supported_models,
             'supported_efforts': self.supported_efforts or [],
-            'models_refreshed_at': self.models_refreshed_at.isoformat() if self.models_refreshed_at else None,
+            'models_refreshed_at': ts(self.models_refreshed_at),
             'models_error': self.models_error,
         }
 
@@ -222,8 +231,8 @@ class Task(db.Model):
             'selected_effort': self.selected_effort,
             'execution_mode': self.execution_mode,
             'queue_when_offline': self.queue_when_offline,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'created_at': ts(self.created_at),
+            'updated_at': ts(self.updated_at),
             'project_location': self.project_location.to_dict() if self.project_location else None,
             'selected_agent': self.selected_agent.to_dict() if self.selected_agent else None,
         }
@@ -266,8 +275,8 @@ class TaskExecution(db.Model):
             'git_branch': self.git_branch,
             'cli_invocation': self.cli_invocation,
             'status': self.status,
-            'started_at': self.started_at.isoformat() if self.started_at else None,
-            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'started_at': ts(self.started_at),
+            'completed_at': ts(self.completed_at),
             'exit_code': self.exit_code,
             'error_message': self.error_message,
         }
@@ -326,7 +335,7 @@ class Notification(db.Model):
             'body': self.body,
             'task_id': self.task_id,
             'is_read': self.is_read,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'created_at': ts(self.created_at),
         }
 
 
@@ -367,7 +376,7 @@ class DeviceQuota(db.Model):
             'credits_data': self.credits_data,
             'credits_error': self.credits_error,
             'retrieval_error': self.retrieval_error,
-            'refreshed_at': self.refreshed_at.isoformat() if self.refreshed_at else None,
+            'refreshed_at': ts(self.refreshed_at),
             'freshness': self.freshness(device_status),
             'device_status': device_status,
         }

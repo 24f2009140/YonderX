@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 class AntigravityAdapter:
     PROVIDER = 'antigravity'
 
+    # Verified from agy.exe --help:
+    # --effort  Reasoning effort for the current CLI session (low|medium|high|xhigh|max)
+    SUPPORTED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
     # Map YonderX modes to agy CLI modes
     MODE_MAP = {
         'plan': 'plan',
@@ -48,7 +52,7 @@ class AntigravityAdapter:
         'execute': 'auto',
     }
 
-    def __init__(self, executable_path: str):
+    def __init__(self, executable_path: str = ''):
         self.exe = executable_path or self._find_exe()
 
     @staticmethod
@@ -67,19 +71,21 @@ class AntigravityAdapter:
             return False, f'Antigravity executable not found: {self.exe}'
         return True, ''
 
-    def describe_invocation(self, prompt: str, mode: str, model: str, working_dir: str) -> str:
+    def describe_invocation(self, prompt: str, mode: str, model: str, working_dir: str, effort: str = None) -> str:
         """Return a sanitised description of the CLI command (no secrets)."""
         agy_mode = self.MODE_MAP.get(mode, 'plan')
         parts = [self.exe, f'--mode {agy_mode}', f'--add-dir {working_dir}',
                  '--output-format stream-json']
         if model:
             parts.append(f'--model {model}')
+        if effort:
+            parts.append(f'--effort {effort}')
         if mode == 'execute':
             parts.append('--dangerously-skip-permissions')
         parts.append('--print=<prompt>')
         return ' '.join(parts)
 
-    def execute(self, prompt: str, mode: str, model: str, working_dir: str) -> Generator[dict, None, None]:
+    def execute(self, prompt: str, mode: str, model: str, working_dir: str, effort: str = None) -> Generator[dict, None, None]:
         """
         Run the agent and yield event dicts:
           {'type': 'stdout'|'stderr'|'system', 'content': str}
@@ -88,19 +94,25 @@ class AntigravityAdapter:
         agy_mode = self.MODE_MAP.get(mode, 'plan')
         cmd = [
             self.exe,
-            f'--mode', agy_mode,
+            '--mode', agy_mode,
             '--add-dir', working_dir,
             '--output-format', 'stream-json',
         ]
         if model:
             cmd.extend(['--model', model])
+        if effort:
+            if effort not in self.SUPPORTED_EFFORTS:
+                yield {'type': 'stderr', 'content': f'Unsupported effort "{effort}". Supported: {self.SUPPORTED_EFFORTS}'}
+                yield {'type': 'exit', 'exit_code': 1}
+                return
+            cmd.extend(['--effort', effort])
         if mode == 'execute':
             cmd.append('--dangerously-skip-permissions')
         # Attach prompt via --print flag
         cmd.append(f'--print={prompt}')
 
-        logger.info(f'Running agy: mode={agy_mode} model={model} dir={working_dir}')
-        yield {'type': 'system', 'content': f'[agy] mode={agy_mode} model={model or "default"}'}
+        logger.info(f'Running agy: mode={agy_mode} model={model} effort={effort} dir={working_dir}')
+        yield {'type': 'system', 'content': f'[agy] mode={agy_mode} model={model or "default"} effort={effort or "default"}'}
 
         try:
             proc = subprocess.Popen(
@@ -180,3 +192,97 @@ class AntigravityAdapter:
 
         # Unknown event type — emit raw
         return {'type': 'system', 'content': f'[agy {etype}] {json.dumps(event)}'}
+
+    def fetch_models(self) -> Tuple[list, str | None]:
+        """Fetch models from `agy models`. Returns (models, error_message)."""
+        ok, err = self.validate()
+        if not ok:
+            return [], err
+        try:
+            result = subprocess.run(
+                [self.exe, 'models'],
+                capture_output=True, text=True, timeout=20,
+                encoding='utf-8', errors='replace',
+            )
+            models = []
+            for line in result.stdout.splitlines():
+                parts = line.strip().split('\t')
+                if len(parts) >= 2 and parts[0]:
+                    models.append({'id': parts[0].strip(), 'name': parts[1].strip()})
+                elif len(parts) == 1 and parts[0]:
+                    models.append({'id': parts[0].strip(), 'name': parts[0].strip()})
+            if models:
+                return models, None
+            err_msg = (result.stderr or '').strip() or f'agy models returned no models (exit {result.returncode})'
+            return [], err_msg
+        except subprocess.TimeoutExpired:
+            return [], 'Timed out fetching models from agy CLI'
+        except Exception as e:
+            return [], f'Failed to fetch models: {e}'
+
+    def _run_slash_command(self, slash_cmd: str, timeout: int = 20) -> dict:
+        """Execute a CLI slash command via `--output-format stream-json --print=<cmd>`."""
+        ok, err = self.validate()
+        if not ok:
+            return {'ok': False, 'error': err}
+        try:
+            proc = subprocess.run(
+                [self.exe, '--output-format', 'stream-json', f'--print={slash_cmd}'],
+                capture_output=True, text=True, timeout=timeout,
+                encoding='utf-8', errors='replace',
+            )
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'error': f'Timed out running {slash_cmd}'}
+        except Exception as e:
+            return {'ok': False, 'error': f'Failed to run {slash_cmd}: {e}'}
+
+        command_data = None
+        result_obj = None
+        for raw_line in (proc.stdout or '').splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get('event') == 'command_result':
+                command_data = ev.get('command', {}).get('data')
+            elif ev.get('event') == 'result':
+                result_obj = ev.get('result', {})
+                if command_data is None and 'command' in result_obj:
+                    command_data = result_obj.get('command', {}).get('data')
+
+        if result_obj and result_obj.get('status') == 'ERROR':
+            return {
+                'ok': False,
+                'error': result_obj.get('error') or (proc.stderr or '').strip() or f'{slash_cmd} failed',
+            }
+        if command_data is not None:
+            return {'ok': True, 'data': command_data}
+        err_text = (proc.stderr or '').strip() or f'No structured output returned for {slash_cmd}'
+        return {'ok': False, 'error': err_text}
+
+    def fetch_quota_and_credits(self) -> dict:
+        """Retrieve quota pools (/usage) and AI credits (/credits) from the local agy CLI."""
+        usage_res = self._run_slash_command('/usage')
+        credits_res = self._run_slash_command('/credits')
+
+        groups = None
+        retrieval_error = None
+        if usage_res.get('ok'):
+            groups = usage_res['data'].get('groups', [])
+        else:
+            retrieval_error = usage_res.get('error', 'Failed to retrieve usage')
+
+        credits_data = credits_res.get('data') if credits_res.get('ok') else None
+        credits_error = None if credits_res.get('ok') else credits_res.get('error')
+
+        return {
+            'provider': self.PROVIDER,
+            'account_identity': None,  # CLI does not expose account email in /usage or /credits
+            'groups': groups,
+            'credits_data': credits_data,
+            'credits_error': credits_error,
+            'retrieval_error': retrieval_error,
+        }

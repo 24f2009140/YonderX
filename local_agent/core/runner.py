@@ -47,18 +47,47 @@ class TaskRunner:
         working_dir = location.get('absolute_path', '')
         mode = task.get('execution_mode', 'plan')
         model = task.get('selected_model') or None
+        effort = task.get('selected_effort') or None
         description = task.get('description', '')
         additional = task.get('additional_instructions', '')
 
         logger.info(f'Starting task {task_id} | provider={agent_provider} | mode={mode} | dir={working_dir}')
 
-        # Validate directory
-        if not working_dir or not os.path.isdir(working_dir):
-            msg = f'Working directory does not exist or is inaccessible: {working_dir!r}'
+        # Validate directory (create safely if it's a new project inside a registered workspace root)
+        if not working_dir:
+            msg = 'Working directory is empty.'
             logger.error(msg)
             self.client.update_task_status(task_id, 'FAILED', execution_id=execution_id, error_message=msg)
             self.client.append_logs(task_id, execution_id, [{'stream_type': 'system', 'content': msg}])
             return
+
+        if not os.path.isdir(working_dir):
+            roots = self.config.get('workspace_roots') or []
+            abs_target = os.path.abspath(working_dir)
+            allowed = False
+            for r in roots:
+                abs_root = os.path.abspath(r)
+                try:
+                    if os.path.commonpath([abs_root, abs_target]) == abs_root and abs_target != abs_root:
+                        allowed = True
+                        break
+                except ValueError:
+                    continue
+            if allowed:
+                try:
+                    os.makedirs(abs_target, exist_ok=True)
+                    logger.info(f'Created new project directory inside workspace root: {abs_target}')
+                except Exception as e:
+                    msg = f'Failed to create project directory {abs_target}: {e}'
+                    logger.error(msg)
+                    self.client.update_task_status(task_id, 'FAILED', execution_id=execution_id, error_message=msg)
+                    return
+            else:
+                msg = f'Working directory does not exist or is outside registered workspace roots: {working_dir!r}'
+                logger.error(msg)
+                self.client.update_task_status(task_id, 'FAILED', execution_id=execution_id, error_message=msg)
+                self.client.append_logs(task_id, execution_id, [{'stream_type': 'system', 'content': msg}])
+                return
 
         # Get adapter
         AdapterClass = ADAPTERS.get(agent_provider)
@@ -92,7 +121,7 @@ class TaskRunner:
             task_id, 'RUNNING',
             execution_id=execution_id,
             git_branch=git_branch,
-            cli_invocation=adapter.describe_invocation(prompt, mode, model, working_dir),
+            cli_invocation=adapter.describe_invocation(prompt, mode, model, working_dir, effort=effort),
         )
         self.client.append_logs(task_id, execution_id, [
             {'stream_type': 'system', 'content': f'Task started. Directory: {working_dir}'},
@@ -108,7 +137,7 @@ class TaskRunner:
                 self.client.append_logs(task_id, execution_id, list(log_buffer))
                 log_buffer.clear()
 
-        for event in adapter.execute(prompt, mode, model, working_dir):
+        for event in adapter.execute(prompt, mode, model, working_dir, effort=effort):
             etype = event.get('type', 'stdout')
             content = event.get('content', '')
 

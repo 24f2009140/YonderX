@@ -12,7 +12,7 @@ socketio = SocketIO(cors_allowed_origins="*", async_mode='threading')
 
 
 def create_app(config_object=None):
-    app = Flask(__name__, static_folder='../frontend/static', template_folder='../frontend/templates')
+    app = Flask(__name__, static_folder='../../frontend/static', template_folder='../../frontend/templates')
 
     if config_object is None:
         from config import Config

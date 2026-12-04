@@ -107,12 +107,16 @@ let _routeParams = {};
 function navigate(route, params = {}) {
   _currentRoute = route;
   _routeParams = params;
-  window.location.hash = '#/' + route + (params.id ? '/' + params.id : '');
-  render();
+  const targetHash = '#/' + route + (params.id ? '/' + params.id : '');
+  if (window.location.hash === targetHash) {
+    render();
+  } else {
+    window.location.hash = targetHash;
+  }
 }
 
 function render() {
-  const hash = window.location.hash.slice(2) || 'dashboard';
+  const hash = window.location.hash.replace(/^#\/?/, '') || 'dashboard';
   const parts = hash.split('/');
   const route = parts[0];
   const id = parts[1];
@@ -240,7 +244,7 @@ async function toggleNotifications() {
   }
   document.body.appendChild(panel);
   setTimeout(() => document.addEventListener('click', (e) => {
-    if (!panel.contains(e.target) && e.target.id !== 'notif-btn') panel.remove();
+    if (!panel.contains(e.target) && !e.target.closest('#notif-btn')) panel.remove();
   }, { once: true }), 10);
   await apiJSON('POST', '/notifications/read-all');
   document.getElementById('notif-dot').style.display = 'none';
@@ -296,7 +300,7 @@ async function renderDashboard() {
       <button class="btn btn-ghost btn-sm" onclick="navigate('devices')">Manage</button>
     </div>
     ${dList.length === 0
-      ? `<p class="text-muted text-sm">No devices paired yet. <a href="#" onclick="navigate('devices')">Pair a device</a></p>`
+      ? `<p class="text-muted text-sm">No devices paired yet. <a href="#/devices" onclick="event.preventDefault();navigate('devices')">Pair a device</a></p>`
       : `<div class="device-grid">${dList.map(d => deviceTileSmall(d)).join('')}</div>`}
   `;
 }
@@ -394,12 +398,22 @@ async function renderNewTask() {
           </select>
         </div>
 
-        <div class="form-group">
-          <label class="form-label">Model</label>
-          <select class="form-select" id="tf-model" disabled>
-            <option value="">Select agent first...</option>
-          </select>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <div class="form-group">
+            <label class="form-label">Model</label>
+            <select class="form-select" id="tf-model" onchange="onModelChange()" disabled>
+              <option value="">Select agent first...</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Reasoning Effort</label>
+            <select class="form-select" id="tf-effort" disabled>
+              <option value="">Agent default</option>
+            </select>
+          </div>
         </div>
+
+        <div id="task-quota-box" style="display:none" class="card mb-3"></div>
 
         <div class="form-group">
           <label class="form-label">Execution Mode *</label>
@@ -453,11 +467,14 @@ function selectMode(value) {
   if (inp) inp.value = value;
 }
 
+let _currentDeviceQuota = null;
+
 async function onDeviceChange() {
   const deviceId = document.getElementById('tf-device').value;
   const status = document.getElementById('tf-device').selectedOptions[0]?.dataset?.status;
   const hint = document.getElementById('device-status-hint');
   const queueRow = document.getElementById('offline-queue-row');
+  _currentDeviceQuota = null;
 
   if (status === 'offline') {
     hint.textContent = 'This device is currently offline.';
@@ -472,28 +489,39 @@ async function onDeviceChange() {
   const projSel = document.getElementById('tf-project');
   const agentSel = document.getElementById('tf-agent');
   const modelSel = document.getElementById('tf-model');
+  const effortSel = document.getElementById('tf-effort');
+  const quotaBox = document.getElementById('task-quota-box');
   projSel.innerHTML = '<option value="">Loading...</option>';
   projSel.disabled = true;
   agentSel.innerHTML = '<option value="">Loading...</option>';
   agentSel.disabled = true;
   modelSel.innerHTML = '<option value="">Select agent first...</option>';
   modelSel.disabled = true;
+  if (effortSel) { effortSel.innerHTML = '<option value="">Agent default</option>'; effortSel.disabled = true; }
+  if (quotaBox) { quotaBox.style.display = 'none'; quotaBox.innerHTML = ''; }
+  document.getElementById('submit-btn').disabled = false;
 
   if (!deviceId) return;
 
-  // Load projects
-  const locs = await apiJSON('GET', `/projects/by-device/${deviceId}`) || [];
+  // Load projects, agents, and quota in parallel
+  const [locs, agents, quota] = await Promise.all([
+    apiJSON('GET', `/projects/by-device/${deviceId}`),
+    apiJSON('GET', `/agents/by-device/${deviceId}?registered_only=true`),
+    apiJSON('GET', `/devices/${deviceId}/quota`),
+  ]);
+
+  _currentDeviceQuota = quota;
+
   projSel.innerHTML = `<option value="">Select a project...</option>
-    ${locs.map(l => `<option value="${l.id}" data-path="${esc(l.absolute_path)}">${esc(l.project_name||l.absolute_path)}</option>`).join('')}
+    ${(locs||[]).map(l => `<option value="${l.id}" data-path="${esc(l.absolute_path)}">${esc(l.project_name||l.absolute_path)}</option>`).join('')}
     <option value="__new__">+ Create New Project</option>`;
   projSel.disabled = false;
 
-  // Load agents
-  const agents = await apiJSON('GET', `/agents/by-device/${deviceId}?registered_only=true`) || [];
+  const aList = agents || [];
   agentSel.innerHTML = `<option value="">Select an agent...</option>
-    ${agents.map(a => `<option value="${a.id}" data-models='${JSON.stringify(a.supported_models||[])}'>${esc(a.display_name||a.provider)}</option>`).join('')}`;
-  agentSel.disabled = agents.length === 0;
-  if (agents.length === 0) agentSel.innerHTML = '<option value="">No agents registered on this device</option>';
+    ${aList.map(a => `<option value="${a.id}" data-provider="${esc(a.provider)}" data-models='${JSON.stringify(a.supported_models||[])}' data-efforts='${JSON.stringify(a.supported_efforts||[])}' data-model-err="${esc(a.models_error||'')}'>${esc(a.display_name||a.provider)}</option>`).join('')}`;
+  agentSel.disabled = aList.length === 0;
+  if (aList.length === 0) agentSel.innerHTML = '<option value="">No agents registered on this device</option>';
 }
 
 async function onProjectChange() {
@@ -527,16 +555,110 @@ function updateNewProjectPath() {
 function onAgentChange() {
   const agentSel = document.getElementById('tf-agent');
   const modelSel = document.getElementById('tf-model');
+  const effortSel = document.getElementById('tf-effort');
   const opt = agentSel.selectedOptions[0];
-  if (!opt || !opt.value) { modelSel.disabled = true; return; }
+  if (!opt || !opt.value) {
+    modelSel.disabled = true;
+    if (effortSel) effortSel.disabled = true;
+    onModelChange();
+    return;
+  }
   const models = JSON.parse(opt.dataset.models || '[]');
+  const efforts = JSON.parse(opt.dataset.efforts || '[]');
+  const modelErr = opt.dataset.modelErr || '';
+
   if (models.length === 0) {
-    modelSel.innerHTML = '<option value="">Agent manages model selection</option>';
+    modelSel.innerHTML = `<option value="">${modelErr ? 'Model list unavailable' : 'Agent manages model selection'}</option>`;
     modelSel.disabled = true;
   } else {
-    modelSel.innerHTML = `<option value="">Default model</option>${models.map(m => `<option value="${m.id||m}">${esc(m.name||m)}</option>`).join('')}`;
+    modelSel.innerHTML = `<option value="">Default model</option>${models.map(m => `<option value="${esc(m.id||m)}" data-name="${esc(m.name||m.id||m)}">${esc(m.name||m)}</option>`).join('')}`;
     modelSel.disabled = false;
   }
+
+  if (effortSel) {
+    if (efforts.length === 0) {
+      effortSel.innerHTML = '<option value="">Not supported by agent</option>';
+      effortSel.disabled = true;
+    } else {
+      effortSel.innerHTML = `<option value="">Agent default</option>${efforts.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join('')}`;
+      effortSel.disabled = false;
+    }
+  }
+  onModelChange();
+}
+
+function findQuotaGroupForModel(modelId, modelName, groups) {
+  if (!groups || !groups.length) return null;
+  const needle = (modelName || modelId || '').toLowerCase();
+  if (!needle) return null;
+  for (const g of groups) {
+    const desc = (g.description || '').toLowerCase();
+    const gname = (g.name || '').toLowerCase();
+    if (needle.includes('gemini') && gname.includes('gemini')) return g;
+    if ((needle.includes('claude') || needle.includes('gpt')) && (gname.includes('claude') || gname.includes('gpt'))) return g;
+    // Direct substring match against group description
+    const baseName = needle.replace(/\s*\(.*?\)\s*/g, '').trim();
+    if (baseName && desc.includes(baseName)) return g;
+  }
+  return null;
+}
+
+function onModelChange() {
+  const quotaBox = document.getElementById('task-quota-box');
+  const submitBtn = document.getElementById('submit-btn');
+  const agentOpt = document.getElementById('tf-agent')?.selectedOptions[0];
+  const modelSel = document.getElementById('tf-model');
+  if (!quotaBox) return;
+
+  if (!agentOpt || !agentOpt.value || agentOpt.dataset.provider !== 'antigravity') {
+    quotaBox.style.display = 'none';
+    if (submitBtn) submitBtn.disabled = false;
+    return;
+  }
+
+  const q = _currentDeviceQuota;
+  if (!q || (!q.groups?.length && q.freshness !== 'live')) {
+    quotaBox.style.display = '';
+    quotaBox.innerHTML = `<div class="text-sm" style="color:var(--status-warning)">
+      Quota status: <strong>${esc(q?.freshness || 'unavailable')}</strong>${q?.retrieval_error ? ' — ' + esc(q.retrieval_error) : ''}
+    </div>`;
+    if (submitBtn) submitBtn.disabled = false;
+    return;
+  }
+
+  const modelOpt = modelSel?.selectedOptions[0];
+  const modelId = modelSel?.value || '';
+  const modelName = modelOpt?.dataset?.name || modelId;
+  const group = findQuotaGroupForModel(modelId, modelName, q.groups);
+
+  const staleBadge = q.freshness === 'stale'
+    ? '<span class="badge badge-queued">STALE (Device Offline)</span>'
+    : `<span class="badge badge-${q.freshness === 'live' ? 'online' : 'pending'}">${esc(q.freshness)}</span>`;
+
+  let exhausted = false;
+  let body = `<div class="flex-between mb-1"><strong style="font-size:12px">Antigravity Quota</strong>${staleBadge}</div>`;
+
+  if (group) {
+    const activeBuckets = (group.buckets || []).filter(b => !b.disabled);
+    const exhaustedBucket = activeBuckets.find(b => b.remaining_fraction === 0);
+    if (exhaustedBucket && !q.credits_data && q.freshness !== 'stale') {
+      exhausted = true;
+    }
+    body += `<div class="text-sm"><strong>${esc(group.name)}</strong>: ${activeBuckets.map(b => {
+      const pct = Math.round((b.remaining_fraction ?? 0) * 100);
+      const color = pct === 0 ? 'var(--status-offline)' : (pct < 20 ? 'var(--status-warning)' : 'var(--status-online)');
+      return `<span style="color:${color};font-weight:600">${esc(b.name)}: ${pct}%</span>` + (b.reset_time ? ` <span class="text-muted">(resets ${timeAgoFuture(b.reset_time)})</span>` : '');
+    }).join(' · ')}</div>`;
+    if (exhausted) {
+      body += `<div class="text-sm mt-1" style="color:var(--status-offline)">Selected model pool is exhausted (0% remaining) and no AI Premium credits were found. Select another model or wait for reset.</div>`;
+    }
+  } else {
+    body += `<div class="text-sm text-muted">Select a model to see its quota pool.</div>`;
+  }
+
+  quotaBox.style.display = '';
+  quotaBox.innerHTML = body;
+  if (submitBtn) submitBtn.disabled = exhausted;
 }
 
 async function submitTask(e) {
@@ -574,6 +696,7 @@ async function submitTask(e) {
     project_location_id: locationId,
     selected_agent_id: document.getElementById('tf-agent').value,
     selected_model: document.getElementById('tf-model').value || null,
+    selected_effort: document.getElementById('tf-effort')?.value || null,
     execution_mode: mode,
     queue_when_offline: document.getElementById('tf-queue')?.checked || false,
   };
@@ -614,7 +737,7 @@ async function renderTasks() {
         <thead><tr><th>Title</th><th>Status</th><th>Mode</th><th>Device</th><th>Created</th><th></th></tr></thead>
         <tbody>${tasks.map(t => `
           <tr>
-            <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><a href="#" onclick="navigate('task-detail',{id:'${t.id}'})">${esc(t.title)}</a></td>
+            <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><a href="#/task-detail/${t.id}" onclick="event.preventDefault();navigate('task-detail',{id:'${t.id}'})">${esc(t.title)}</a></td>
             <td>${statusBadge(t.status)}</td>
             <td>${esc(t.execution_mode)}</td>
             <td class="text-muted text-sm">${esc(t.selected_device_id.slice(0,8)+'...')}</td>
@@ -672,6 +795,7 @@ async function renderTaskDetail(taskId) {
           <tr><td style="color:var(--text2);padding:3px 12px 3px 0">Directory</td><td class="text-mono">${esc(task.project_location?.absolute_path||'—')}</td></tr>
           <tr><td style="color:var(--text2);padding:3px 12px 3px 0">Agent</td><td>${esc(task.selected_agent?.display_name||task.selected_agent?.provider||'—')}</td></tr>
           <tr><td style="color:var(--text2);padding:3px 12px 3px 0">Model</td><td>${esc(task.selected_model||'Default')}</td></tr>
+          ${(task.selected_effort||latestExec?.effort)?`<tr><td style="color:var(--text2);padding:3px 12px 3px 0">Reasoning Effort</td><td>${esc(task.selected_effort||latestExec.effort)}</td></tr>`:''}
           <tr><td style="color:var(--text2);padding:3px 12px 3px 0">Mode</td><td>${esc(task.execution_mode)}</td></tr>
           ${latestExec?`<tr><td style="color:var(--text2);padding:3px 12px 3px 0">Git branch</td><td class="text-mono">${esc(latestExec.git_branch||'—')}</td></tr>`:''}
         </table>
@@ -861,28 +985,107 @@ async function renderAgents() {
     return;
   }
   const rows = [];
+  const quotas = [];
   for (const d of devices) {
-    const agents = await apiJSON('GET', `/agents/by-device/${d.id}`) || [];
-    for (const a of agents) {
+    const [agents, quota] = await Promise.all([
+      apiJSON('GET', `/agents/by-device/${d.id}`),
+      apiJSON('GET', `/devices/${d.id}/quota`),
+    ]);
+    for (const a of (agents || [])) {
       rows.push({ device: d, agent: a });
     }
+    if (quota) quotas.push({ device: d, quota });
   }
-  c.innerHTML = rows.length === 0
+  c.innerHTML = (rows.length === 0
     ? `<div class="empty-state"><h3>No agents detected</h3><p>Start the Local Agent on a paired device. It will discover installed coding agents automatically.</p></div>`
     : `<div class="card" style="padding:0"><table class="table">
-        <thead><tr><th>Agent</th><th>Provider</th><th>Device</th><th>Detected</th><th>Registered</th><th></th></tr></thead>
+        <thead><tr><th>Agent</th><th>Device</th><th>Models</th><th>Efforts</th><th>Registered</th><th></th></tr></thead>
         <tbody>${rows.map(({device:d,agent:a})=>`
           <tr>
-            <td><strong>${esc(a.display_name||a.provider)}</strong><div class="text-muted text-sm text-mono">${esc(a.executable_path||'')}</div></td>
-            <td>${esc(a.provider)}</td>
+            <td><strong>${esc(a.display_name||a.provider)}</strong> <span class="text-muted text-sm">${esc(a.version||'')}</span><div class="text-muted text-sm text-mono">${esc(a.executable_path||'')}</div></td>
             <td>${esc(d.device_name)}</td>
-            <td>${a.is_detected?'Yes':'No'}</td>
+            <td>${(a.supported_models||[]).length} model(s)${a.models_refreshed_at?`<div class="text-muted text-sm">${timeAgo(a.models_refreshed_at)}</div>`:''}${a.models_error?`<div class="text-sm" style="color:var(--status-offline)">${esc(a.models_error)}</div>`:''}</td>
+            <td class="text-sm text-muted">${(a.supported_efforts||[]).join(', ')||'—'}</td>
             <td>${a.is_registered?'<span style="color:var(--status-online)">Yes</span>':'<span style="color:var(--text2)">No</span>'}</td>
-            <td>${a.is_registered
-              ?`<button class="btn btn-ghost btn-sm" onclick="unregisterAgent('${a.id}','${d.id}')">Unregister</button>`
-              :`<button class="btn btn-sm" onclick="registerAgent('${a.id}','${d.id}')">Register</button>`}</td>
+            <td class="flex gap-2">
+              <button class="btn btn-ghost btn-sm" ${d.status!=='online'?'disabled title="Device offline"':''} onclick="refreshModels('${d.id}')">Refresh Models</button>
+              ${a.is_registered
+                ?`<button class="btn btn-ghost btn-sm" onclick="unregisterAgent('${a.id}','${d.id}')">Unregister</button>`
+                :`<button class="btn btn-sm" onclick="registerAgent('${a.id}','${d.id}')">Register</button>`}
+            </td>
           </tr>`).join('')}
-        </tbody></table></div>`;
+        </tbody></table></div>`)
+    + `<div class="divider"></div>
+       <div style="font-size:14px;font-weight:600;margin-bottom:12px">Antigravity Quota & Usage</div>
+       ${quotas.map(({device:d, quota:q}) => renderQuotaCard(d, q)).join('')}`;
+}
+
+function renderQuotaCard(device, q) {
+  const isOffline = device.status !== 'online';
+  const freshnessBadge = q.freshness === 'stale'
+    ? '<span class="badge badge-queued">STALE — Device Offline</span>'
+    : q.freshness === 'live'
+      ? '<span class="badge badge-online">LIVE</span>'
+      : q.freshness === 'error'
+        ? '<span class="badge badge-failed">ERROR</span>'
+        : `<span class="badge badge-pending">${esc(q.freshness||'unavailable')}</span>`;
+
+  const groupsHtml = (q.groups && q.groups.length > 0)
+    ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px;margin-top:12px">
+        ${q.groups.map(g => `
+          <div style="border:1px solid var(--border);border-radius:var(--radius);padding:12px;background:var(--surface2)">
+            <div style="font-weight:600;font-size:13px">${esc(g.name)}</div>
+            <div class="text-muted text-sm mb-2">${esc(g.description||'')}</div>
+            ${(g.buckets||[]).map(b => {
+              if (b.disabled) {
+                return `<div class="text-sm text-muted mt-1">${esc(b.name)}: <em>disabled</em></div>`;
+              }
+              const pct = Math.round((b.remaining_fraction ?? 0) * 100);
+              const color = pct === 0 ? 'var(--status-offline)' : (pct < 20 ? 'var(--status-warning)' : 'var(--status-online)');
+              return `<div class="mt-1">
+                <div class="flex-between text-sm"><span>${esc(b.name)}</span><strong style="color:${color}">${pct}%</strong></div>
+                <div style="height:4px;background:var(--border);border-radius:2px;margin-top:3px;overflow:hidden">
+                  <div style="height:100%;width:${pct}%;background:${color}"></div>
+                </div>
+                ${b.reset_time ? `<div class="text-muted text-sm mt-1">Resets ${timeAgoFuture(b.reset_time)} (${new Date(b.reset_time).toLocaleString()})</div>` : ''}
+              </div>`;
+            }).join('')}
+          </div>
+        `).join('')}
+      </div>`
+    : `<div class="text-muted text-sm mt-2">${esc(q.retrieval_error || 'No quota pools retrieved yet.')}</div>`;
+
+  const creditsHtml = q.credits_data
+    ? `<div class="mt-2 text-sm"><strong>AI Premium Credits:</strong> ${esc(JSON.stringify(q.credits_data))}</div>`
+    : (q.credits_error ? `<div class="mt-2 text-sm text-muted"><strong>AI Premium Credits:</strong> ${esc(q.credits_error)}</div>` : '');
+
+  return `<div class="card mb-3">
+    <div class="flex-between">
+      <div>
+        <strong>${esc(device.device_name)}</strong>
+        ${q.account_identity ? `<span class="text-muted text-sm"> (${esc(q.account_identity)})</span>` : ''}
+        <div class="text-muted text-sm">Last refreshed: ${q.refreshed_at ? timeAgo(q.refreshed_at) + ' (' + new Date(q.refreshed_at).toLocaleString() + ')' : 'never'}</div>
+      </div>
+      <div class="flex gap-2">
+        ${freshnessBadge}
+        <button class="btn btn-sm" ${isOffline?'disabled title="Device is offline"':''} onclick="refreshQuota('${device.id}')">Refresh</button>
+      </div>
+    </div>
+    ${groupsHtml}
+    ${creditsHtml}
+  </div>`;
+}
+
+async function refreshModels(deviceId) {
+  const r = await apiJSON('POST', `/agents/by-device/${deviceId}/refresh`);
+  if (r?.error) toast(r.error, 'error');
+  else { toast('Model refresh requested — agent will update on next heartbeat', 'info'); setTimeout(() => renderAgents(), 4000); }
+}
+
+async function refreshQuota(deviceId) {
+  const r = await apiJSON('POST', `/devices/${deviceId}/quota/refresh`);
+  if (r?.error) toast(r.error, 'error');
+  else { toast('Quota refresh requested — agent will update on next heartbeat', 'info'); setTimeout(() => renderAgents(), 4000); }
 }
 
 // ── Execution History ─────────────────────────────────────────────────────────
@@ -975,7 +1178,7 @@ function renderLogin() {
           </div>
           <button type="submit" class="btn btn-primary w-full">Sign In</button>
         </form>
-        <div class="auth-link">No account? <a href="#" onclick="navigate('register')">Create one</a></div>
+        <div class="auth-link">No account? <a href="#/register" onclick="event.preventDefault();navigate('register')">Create one</a></div>
       </div>
     </div>`;
 }
@@ -1021,7 +1224,7 @@ function renderRegister() {
           </div>
           <button type="submit" class="btn btn-primary w-full">Create Account</button>
         </form>
-        <div class="auth-link">Already have an account? <a href="#" onclick="navigate('login')">Sign in</a></div>
+        <div class="auth-link">Already have an account? <a href="#/login" onclick="event.preventDefault();navigate('login')">Sign in</a></div>
       </div>
     </div>`;
 }
@@ -1056,6 +1259,17 @@ function timeAgo(isoStr) {
   if (diff < 3600) return Math.floor(diff/60) + 'm ago';
   if (diff < 86400) return Math.floor(diff/3600) + 'h ago';
   return Math.floor(diff/86400) + 'd ago';
+}
+
+function timeAgoFuture(isoStr) {
+  if (!isoStr) return '';
+  const diff = (new Date(isoStr).getTime() - Date.now()) / 1000;
+  if (diff <= 0) return 'now';
+  if (diff < 3600) return 'in ' + Math.ceil(diff/60) + 'm';
+  if (diff < 86400) return 'in ' + Math.floor(diff/3600) + 'h';
+  const days = Math.floor(diff/86400);
+  const hrs = Math.floor((diff % 86400) / 3600);
+  return `in ${days}d ${hrs}h`;
 }
 
 function statusBadge(status) {

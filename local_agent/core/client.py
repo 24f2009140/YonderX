@@ -49,10 +49,12 @@ class ServerClient:
                 headers=self._headers,
                 timeout=TIMEOUT,
             )
-            return r.ok
+            if r.ok:
+                return r.json()
+            return None
         except Exception as e:
             logger.debug(f'Heartbeat failed: {e}')
-            return False
+            return None
 
     def get_pending_tasks(self):
         try:
@@ -129,7 +131,33 @@ class ServerClient:
             logger.error(f'Agent report error: {e}')
             return False
 
+    def report_quota(self, quota_data):
+        try:
+            r = requests.post(
+                f'{self.base}/api/devices/agent/quota',
+                json=quota_data,
+                headers=self._headers,
+                timeout=TIMEOUT,
+            )
+            return r.ok
+        except Exception as e:
+            logger.error(f'Quota report error: {e}')
+            return False
+
     def add_workspace_root(self, path):
-        # This is handled server-side by the user; just log
-        logger.info(f'Workspace root registered locally: {path}')
-        return True
+        return self.sync_workspace_roots([path])
+
+    def sync_workspace_roots(self, paths):
+        if not paths:
+            return True
+        try:
+            r = requests.post(
+                f'{self.base}/api/devices/agent/workspace-roots',
+                json={'paths': paths},
+                headers=self._headers,
+                timeout=TIMEOUT,
+            )
+            return r.ok
+        except Exception as e:
+            logger.error(f'Workspace root sync error: {e}')
+            return False

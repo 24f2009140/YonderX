@@ -283,3 +283,29 @@ def agent_report_quota():
     quota.refreshed_at = datetime.now(timezone.utc)
     db.session.commit()
     return jsonify({'ok': True}), 200
+
+
+@devices_bp.route('/agent/workspace-roots', methods=['POST'])
+def agent_sync_workspace_roots():
+    """Local Agent syncs its configured workspace root directories to the server."""
+    auth = request.headers.get('X-Device-Token', '')
+    device_id = request.headers.get('X-Device-ID', '')
+    if not auth or not device_id:
+        return jsonify({'error': 'Missing auth headers'}), 401
+
+    device = db.session.get(Device, device_id)
+    if not device or device.is_revoked or not device.is_paired or device.token_hash != _hash_token(auth):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json(silent=True) or {}
+    paths = [p.strip() for p in (data.get('paths') or []) if p and p.strip()]
+
+    existing = {r.path: r for r in device.workspace_roots.all()}
+    for p in paths:
+        if p in existing:
+            existing[p].is_active = True
+        else:
+            db.session.add(WorkspaceRoot(device_id=device_id, path=p, display_name=p, is_active=True))
+
+    db.session.commit()
+    return jsonify({'ok': True, 'count': len(paths)}), 200

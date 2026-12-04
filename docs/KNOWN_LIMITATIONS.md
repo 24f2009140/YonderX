@@ -31,22 +31,23 @@ and responses in real time.
 
 ---
 
-### Quota / Authentication
+### Quota, Credits & Account Identity
 
-The Antigravity CLI uses your existing agy.exe login credentials. If your
-account quota is exhausted (e.g., the error `RESOURCE_EXHAUSTED (code 429)`),
-execution will fail. YonderX surfaces the error in the execution log.
-There is no workaround on the YonderX side — you must wait for your quota to
-reset or upgrade your subscription.
+YonderX retrieves Antigravity quota pools via `agy.exe --output-format stream-json --print="/usage"` and AI Premium credits via `agy.exe --output-format stream-json --print="/credits"`.
+
+Verified limitations:
+- **Account identity:** The `agy.exe` `/usage` and `/credits` JSON responses do not include the signed-in Google account email or user ID. YonderX displays `account_identity` as `null` rather than reading undocumented internal credential files.
+- **AI Premium credits:** Accounts without AI Premium credits return `"/credits failed: retrieving credits: no credits info found"`. YonderX surfaces this message directly instead of fabricating a credit balance.
+- **5-hour window when weekly limit is exhausted:** When a pool's weekly limit reaches `0%`, `agy` marks the 5-hour bucket `disabled: true`. YonderX hides disabled buckets or marks them `disabled` without fabricating a percentage.
+- **Offline devices:** When a device is offline, YonderX marks its last known quota as `STALE (Device Offline)` and disables live refresh until the device reconnects.
 
 ---
 
-### Model selection
+### Model selection & Reasoning Effort (`--effort`)
 
-Models are fetched from `agy.exe models` at agent discovery time. If agy cannot
-reach the model list endpoint (quota exhausted, no network), the model list will
-be empty. YonderX will still submit the task with the `--model` flag if a model
-was selected before the agent went offline; otherwise the default model is used.
+Models are fetched from `agy.exe models` and cached locally with a timestamp in `yonderx_agent.json`. If `agy.exe` cannot reach the model endpoint (e.g., network failure), the Local Agent preserves the last cached model list and reports the retrieval error.
+
+Reasoning effort (`--effort`) supports `low`, `medium`, `high`, `xhigh`, and `max` as documented by `agy.exe --help`. Note that `agy.exe models` does not publish per-model effort matrices (some Gemini models encode effort in their model ID, e.g. `gemini-4-hydrogen-high`, while Claude/GPT models do not). YonderX passes `--effort <level>` only when explicitly selected by the user.
 
 ---
 
