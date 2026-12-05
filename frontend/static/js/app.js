@@ -400,10 +400,14 @@ async function renderNewTask() {
 
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div class="form-group">
-            <label class="form-label">Model</label>
+            <div class="flex-between mb-1">
+              <label class="form-label" style="margin-bottom:0">Model</label>
+              <button type="button" class="btn btn-ghost btn-sm" id="tf-refresh-models" style="padding:1px 6px;font-size:11px;display:none" onclick="refreshModelsFromTaskForm()">Refresh</button>
+            </div>
             <select class="form-select" id="tf-model" onchange="onModelChange()" disabled>
               <option value="">Select agent first...</option>
             </select>
+            <div id="tf-model-hint" class="text-sm mt-1" style="display:none"></div>
           </div>
           <div class="form-group">
             <label class="form-label">Reasoning Effort</label>
@@ -519,9 +523,16 @@ async function onDeviceChange() {
 
   const aList = agents || [];
   agentSel.innerHTML = `<option value="">Select an agent...</option>
-    ${aList.map(a => `<option value="${a.id}" data-provider="${esc(a.provider)}" data-models='${JSON.stringify(a.supported_models||[])}' data-efforts='${JSON.stringify(a.supported_efforts||[])}' data-model-err="${esc(a.models_error||'')}'>${esc(a.display_name||a.provider)}</option>`).join('')}`;
+    ${aList.map(a => `<option value="${a.id}" data-provider="${esc(a.provider)}" data-models='${JSON.stringify(a.supported_models||[])}' data-efforts='${JSON.stringify(a.supported_efforts||[])}' data-model-err="${esc(a.models_error||'')}" data-refreshed="${esc(a.models_refreshed_at||'')}">${esc(a.display_name||a.provider)}</option>`).join('')}`;
   agentSel.disabled = aList.length === 0;
-  if (aList.length === 0) agentSel.innerHTML = '<option value="">No agents registered on this device</option>';
+  if (aList.length === 0) {
+    agentSel.innerHTML = '<option value="">No agents registered on this device</option>';
+  } else if (aList.length === 1) {
+    agentSel.value = aList[0].id;
+    onAgentChange();
+  }
+  const refBtn = document.getElementById('tf-refresh-models');
+  if (refBtn) refBtn.style.display = (status === 'online' && aList.length > 0) ? '' : 'none';
 }
 
 async function onProjectChange() {
@@ -556,23 +567,45 @@ function onAgentChange() {
   const agentSel = document.getElementById('tf-agent');
   const modelSel = document.getElementById('tf-model');
   const effortSel = document.getElementById('tf-effort');
+  const modelHint = document.getElementById('tf-model-hint');
   const opt = agentSel.selectedOptions[0];
   if (!opt || !opt.value) {
     modelSel.disabled = true;
     if (effortSel) effortSel.disabled = true;
+    if (modelHint) modelHint.style.display = 'none';
     onModelChange();
     return;
   }
   const models = JSON.parse(opt.dataset.models || '[]');
   const efforts = JSON.parse(opt.dataset.efforts || '[]');
   const modelErr = opt.dataset.modelErr || '';
+  const refreshedAt = opt.dataset.refreshed || '';
 
   if (models.length === 0) {
-    modelSel.innerHTML = `<option value="">${modelErr ? 'Model list unavailable' : 'Agent manages model selection'}</option>`;
+    modelSel.innerHTML = `<option value="">${modelErr ? 'Model discovery failed' : 'No models discovered'}</option>`;
     modelSel.disabled = true;
+    if (modelHint) {
+      modelHint.style.display = '';
+      modelHint.style.color = 'var(--status-offline)';
+      modelHint.textContent = modelErr || 'No models returned by CLI. Check authentication/network and click Refresh.';
+    }
+  } else if (models.length === 1) {
+    const m = models[0];
+    modelSel.innerHTML = `<option value="${esc(m.id||m)}" data-name="${esc(m.name||m.id||m)}" selected>${esc(m.name||m)}</option>`;
+    modelSel.disabled = false;
+    if (modelHint) {
+      modelHint.style.display = refreshedAt ? '' : 'none';
+      modelHint.style.color = 'var(--text2)';
+      modelHint.textContent = refreshedAt ? `1 model discovered (${timeAgo(refreshedAt)})` : '';
+    }
   } else {
     modelSel.innerHTML = `<option value="">Default model</option>${models.map(m => `<option value="${esc(m.id||m)}" data-name="${esc(m.name||m.id||m)}">${esc(m.name||m)}</option>`).join('')}`;
     modelSel.disabled = false;
+    if (modelHint) {
+      modelHint.style.display = (modelErr || refreshedAt) ? '' : 'none';
+      modelHint.style.color = modelErr ? 'var(--status-warning)' : 'var(--text2)';
+      modelHint.textContent = modelErr ? `Using cached models (${modelErr})` : (refreshedAt ? `${models.length} models (${timeAgo(refreshedAt)})` : '');
+    }
   }
 
   if (effortSel) {
@@ -580,11 +613,23 @@ function onAgentChange() {
       effortSel.innerHTML = '<option value="">Not supported by agent</option>';
       effortSel.disabled = true;
     } else {
-      effortSel.innerHTML = `<option value="">Agent default</option>${efforts.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join('')}`;
+      const cap = s => s === 'xhigh' ? 'XHigh' : s.charAt(0).toUpperCase() + s.slice(1);
+      effortSel.innerHTML = `<option value="">Agent default</option>${efforts.map(e => `<option value="${esc(e)}">${cap(e)}</option>`).join('')}`;
       effortSel.disabled = false;
     }
   }
   onModelChange();
+}
+
+async function refreshModelsFromTaskForm() {
+  const deviceId = document.getElementById('tf-device')?.value;
+  if (!deviceId) return;
+  const r = await apiJSON('POST', `/agents/by-device/${deviceId}/refresh`);
+  if (r?.error) toast(r.error, 'error');
+  else {
+    toast('Refreshing models from device...', 'info');
+    setTimeout(() => onDeviceChange(), 3500);
+  }
 }
 
 function findQuotaGroupForModel(modelId, modelName, groups) {

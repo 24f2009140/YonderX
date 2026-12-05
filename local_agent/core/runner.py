@@ -125,6 +125,7 @@ class TaskRunner:
         )
         self.client.append_logs(task_id, execution_id, [
             {'stream_type': 'system', 'content': f'Task started. Directory: {working_dir}'},
+            {'stream_type': 'system', 'content': f'Model: {model or "default"} | Reasoning effort: {effort or "default"}'},
             {'stream_type': 'system', 'content': f'Git branch: {git_branch or "not a git repo"}'},
         ])
 

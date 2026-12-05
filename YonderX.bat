@@ -39,10 +39,10 @@ if not exist "yonderx_agent.json" (
     )
 )
 
-REM 5. Start Local Agent in the background (pythonw = no terminal window, stays online)
+REM 5. Start Local Agent in the background (detached, singleton-locked)
 echo Starting YonderX Local Agent in background...
 cd /d "%~dp0local_agent"
-start "" pythonw agent.py run
+python agent.py start
 
 echo.
 echo YonderX is running in the background. You can close this window.

@@ -76,23 +76,31 @@ You can also do this from the web app: **Devices → Details → Add Root**.
 
 ---
 
-### 5. Start the Local Agent
+### 5. Start the Local Agent (Background)
 
 ```powershell
 cd c:\Anirudh\Coding\YonderX\local_agent
-python agent.py run
+python agent.py start
 ```
 
-Or use the convenience script from the project root:
+Or double-click `YonderX.bat` in the project root to start both the backend and background agent together.
+
+Lifecycle commands:
 ```powershell
-.\start_agent.bat
+python agent.py start             # Start detached background process (survives terminal close)
+python agent.py stop              # Stop background process cleanly
+python agent.py restart           # Restart background process
+python agent.py status            # Check process PID, server connectivity, roots, and agents
+python agent.py install-startup   # Auto-start in user session on Windows login
+python agent.py uninstall-startup # Remove from Windows login startup
 ```
 
 The agent will:
-- Send a heartbeat every 15 seconds
-- Detect and report Antigravity (agy.exe)
-- Poll for tasks every 5 seconds
-- Execute tasks using the appropriate adapter
+- Run independently of any terminal window (singleton-locked via `yonderx_agent.pid`)
+- Send a heartbeat every 15 seconds and automatically reconnect after network/server restarts
+- Detect and report Antigravity (`agy.exe`) and its models/efforts
+- Retrieve quota pools (`/usage`) and AI credits (`/credits`)
+- Poll for tasks every 5 seconds and execute them in your registered workspace roots
 
 ---
 
@@ -117,28 +125,46 @@ After the Local Agent starts:
 
 ---
 
-## Running as a Windows Background Service
+## Running Automatically on Windows Login
 
-To keep the agent running after you close the terminal, use Windows Task Scheduler or NSSM:
-
-### Option A — Task Scheduler
-
-1. Open Task Scheduler
-2. Create Basic Task → "YonderX Local Agent"
-3. Trigger: At startup
-4. Action: Start a program
-   - Program: `python`
-   - Arguments: `agent.py run`
-   - Start in: `C:\Anirudh\Coding\YonderX\local_agent`
-
-### Option B — NSSM (Non-Sucking Service Manager)
+The Local Agent runs in your **logged-in Windows user session** (not Windows Session 0) so interactive agent sessions and local credentials work normally:
 
 ```powershell
-# Install nssm from https://nssm.cc/download
-nssm install YonderXAgent python
-nssm set YonderXAgent AppParameters "agent.py run"
-nssm set YonderXAgent AppDirectory "C:\Anirudh\Coding\YonderX\local_agent"
-nssm start YonderXAgent
+cd c:\Anirudh\Coding\YonderX\local_agent
+python agent.py install-startup
+```
+
+This creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\YonderXLocalAgent.vbs` (no administrator privileges required) and starts the agent in the background immediately.
+
+---
+
+## Remote Deployment (HTTPS + Reverse Proxy)
+
+The Local Agent connects **outbound-only** to whatever server URL you configure during pairing (`--server https://your-yonderx-domain.com`) or via the `YONDERX_SERVER_URL` environment variable. No inbound port forwarding or public exposure of your computer is required.
+
+Example Nginx reverse proxy config for the central backend:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name your-yonderx-domain.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /socket.io/ {
+        proxy_pass http://127.0.0.1:5000/socket.io/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+    }
+}
 ```
 
 ---
