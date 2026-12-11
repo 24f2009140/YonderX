@@ -232,10 +232,75 @@ def _refresh_quota(client, agents):
         logger.info(f"Reported quota pools: {len(quota_data.get('groups') or [])}")
 
 
+def _build_gmail_listener(config: AgentConfig, runner: TaskRunner):
+    """Build a GmailTaskListener from local config if gmail_dispatch.enabled is True."""
+    gd = config.get('gmail_dispatch') or {}
+    if not gd.get('enabled'):
+        return None
+
+    from gmail_dispatch.allowlist import AllowlistManager
+    from gmail_dispatch.gmail_client import GmailClient
+    from gmail_dispatch.listener import GmailTaskListener
+    from gmail_dispatch.logger_jsonl import StructuredLogger
+    from gmail_dispatch.notifier import EmailNotifier
+    from gmail_dispatch.store import LocalTaskStore
+
+    repo_root = os.path.dirname(AGENT_DIR)
+    data_dir = os.path.abspath(gd.get('data_dir') or os.path.join(repo_root, 'data'))
+    slogger = StructuredLogger(data_dir)
+    store = LocalTaskStore(os.path.join(data_dir, 'yonderx.db'))
+    allowlist = AllowlistManager(
+        gd.get('allowlist_path') or os.path.join(data_dir, 'allowlist.json'),
+        audit_callback=lambda ev: slogger.log_event(ev.get('event_type', 'ALLOWLIST_UPDATED'), extra=ev),
+    )
+    gmail_client = GmailClient(
+        credentials_path=gd.get('credentials_path') or os.path.join(data_dir, 'gmail_credentials.json'),
+        token_path=gd.get('token_path') or os.path.join(data_dir, 'gmail_token.json'),
+    )
+    notifier = EmailNotifier(
+        gmail_client,
+        allowlist,
+        store,
+        slogger,
+        preference=gd.get('notification_preference', 'important_only'),
+    )
+
+    hmac_secret = gd.get('hmac_secret') or os.environ.get('YONDERX_HMAC_SECRET', '')
+    import platform
+    local_device_name = gd.get('device_name') or platform.node()
+    registered_projects = gd.get('registered_projects') or {}
+    workspace_roots = config.get('workspace_roots') or []
+
+    def _get_agents():
+        agents = discover_agents(config=config)
+        for a in agents:
+            a['is_registered'] = True
+        return agents
+
+    return GmailTaskListener(
+        gmail_client=gmail_client,
+        store=store,
+        allowlist=allowlist,
+        notifier=notifier,
+        structured_logger=slogger,
+        task_runner=runner,
+        hmac_secret=hmac_secret,
+        local_device_name=local_device_name,
+        registered_projects=registered_projects,
+        workspace_roots=workspace_roots,
+        get_registered_agents=_get_agents,
+        poll_interval=int(gd.get('poll_interval', 30)),
+        expiration_seconds=int(gd.get('expiration_seconds', 86400)),
+    )
+
+
 def cmd_run(args):
     config = AgentConfig()
-    if not config.get('device_token'):
-        print('Not paired. Run: python agent.py pair --code <CODE> --server <URL>')
+    gd_enabled = bool((config.get('gmail_dispatch') or {}).get('enabled'))
+    has_server = bool(config.get('device_token'))
+
+    if not has_server and not gd_enabled:
+        print('Not configured. Run either:\n  python agent.py gmail-setup --owner <EMAIL>\n  OR\n  python agent.py pair --code <CODE> --server <URL>')
         sys.exit(1)
 
     if not _acquire_pid_lock():
@@ -257,7 +322,7 @@ def cmd_run(args):
         config.set('server_url', server_override.strip().rstrip('/'))
         config.save()
 
-    client = _make_client(config, server_override)
+    client = _make_client(config, server_override) if has_server else None
     runner = TaskRunner(client, config)
 
     try:
@@ -266,9 +331,29 @@ def cmd_run(args):
             _prompt_for_workspace_root(config, client)
             roots = config.get('workspace_roots') or []
 
+        # Start Gmail listener thread if enabled (shares stop_event with Local Agent lifecycle)
+        gmail_listener = _build_gmail_listener(config, runner)
+        if gmail_listener:
+            threading.Thread(
+                target=gmail_listener.run_loop,
+                args=(stop_event,),
+                daemon=True,
+                name='GmailTaskListener',
+            ).start()
+
+        if not has_server:
+            logger.info(f'YonderX Local Agent started in Gmail-only mode (PID {os.getpid()}).')
+            while not stop_event.is_set():
+                stop_event.wait(5)
+            return
+
+        server_url = _get_server_url(config, server_override)
         logger.info(f'YonderX Local Agent started (PID {os.getpid()}).')
-        logger.info(f"Server  : {_get_server_url(config, server_override)}")
+        logger.info(f"Server  : {server_url}")
         logger.info(f"Device  : {config.get('device_id')}")
+
+        agents_lock = threading.Lock()
+        agents_state = {'agents': []}
 
         def _sync_device_state():
             if roots:
@@ -277,43 +362,105 @@ def cmd_run(args):
             logger.info(f"Detected {len(discovered)} agent(s)")
             client.report_agents(discovered)
             _refresh_quota(client, discovered)
+            with agents_lock:
+                agents_state['agents'] = discovered
+            # Pick up any tasks queued while offline
+            for t_obj in client.get_pending_tasks():
+                threading.Thread(target=runner.run_task, args=(t_obj,), daemon=True).start()
             return discovered
 
-        agents = _sync_device_state()
-        was_connected = True
-        heartbeat_interval = 15
-        poll_interval = 5
-        last_heartbeat = 0
+        def _handle_command(cmd_name):
+            if cmd_name == 'refresh_models':
+                logger.info('Server requested model refresh')
+                discovered = discover_agents(config=config)
+                client.report_agents(discovered)
+                with agents_lock:
+                    agents_state['agents'] = discovered
+            elif cmd_name == 'refresh_quota':
+                logger.info('Server requested quota refresh')
+                with agents_lock:
+                    cur_agents = list(agents_state['agents'])
+                _refresh_quota(client, cur_agents)
+
+        # Persistent outbound WebSocket (event-driven push, zero HTTP polling spam)
+        import socketio as sio_lib
+        sio = sio_lib.Client(reconnection=True, reconnection_delay=2, reconnection_delay_max=30, logger=False, engineio_logger=False)
+        ws_connected = threading.Event()
+
+        @sio.event
+        def connect():
+            logger.info('WebSocket connected to server (event-driven push active)')
+            ws_connected.set()
+            threading.Thread(target=_sync_device_state, daemon=True).start()
+
+        @sio.event
+        def disconnect():
+            if ws_connected.is_set():
+                logger.warning('WebSocket disconnected — reconnecting automatically')
+                ws_connected.clear()
+
+        @sio.on('new_task')
+        def on_new_task(task_data):
+            logger.info(f"Received pushed task: {task_data.get('id')} ({task_data.get('title')})")
+            threading.Thread(target=runner.run_task, args=(task_data,), daemon=True).start()
+
+        @sio.on('command')
+        def on_command(data):
+            cmd_name = (data or {}).get('command')
+            if cmd_name:
+                threading.Thread(target=_handle_command, args=(cmd_name,), daemon=True).start()
+
+        def _connect_ws():
+            try:
+                sio.connect(
+                    server_url,
+                    auth={
+                        'device_id': config.get('device_id'),
+                        'device_token': config.get('device_token'),
+                    },
+                    transports=['websocket', 'polling'],
+                    wait_timeout=10,
+                )
+            except Exception as e:
+                logger.warning(f'Initial WebSocket connect failed ({e}); will retry')
+
+        _connect_ws()
+        if not ws_connected.is_set():
+            _sync_device_state()
+
+        last_keepalive = time.time()
+        last_fallback_poll = 0
 
         while not stop_event.is_set():
             now = time.time()
-            if now - last_heartbeat >= heartbeat_interval:
-                hb = client.heartbeat()
-                if hb is not None:
-                    last_heartbeat = now
-                    if not was_connected:
-                        logger.info('Reconnected to server — re-syncing workspace roots, agents, and quota')
-                        was_connected = True
-                        agents = _sync_device_state()
-                    for cmd in (hb.get('commands') or []):
-                        if cmd == 'refresh_models':
-                            logger.info('Server requested model refresh')
-                            agents = discover_agents(config=config)
-                            client.report_agents(agents)
-                        elif cmd == 'refresh_quota':
-                            logger.info('Server requested quota refresh')
-                            _refresh_quota(client, agents)
-                else:
-                    if was_connected:
-                        logger.warning('Server unreachable — will keep retrying automatically')
-                        was_connected = False
+            if ws_connected.is_set():
+                # Quiet WebSocket keepalive every 25s (no HTTP request logs)
+                if now - last_keepalive >= 25:
+                    try:
+                        sio.emit('agent_ping', {})
+                        last_keepalive = now
+                    except Exception:
+                        ws_connected.clear()
+                stop_event.wait(2)
+            else:
+                # Fallback only when WebSocket is down: try reconnect + quiet 30s poll
+                if now - last_fallback_poll >= 30:
+                    last_fallback_poll = now
+                    if not sio.connected:
+                        _connect_ws()
+                    hb = client.heartbeat()
+                    if hb is not None:
+                        for cmd_name in (hb.get('commands') or []):
+                            _handle_command(cmd_name)
+                        for t_obj in client.get_pending_tasks():
+                            threading.Thread(target=runner.run_task, args=(t_obj,), daemon=True).start()
+                stop_event.wait(5)
 
-            tasks = client.get_pending_tasks()
-            for task in tasks:
-                t = threading.Thread(target=runner.run_task, args=(task,), daemon=True)
-                t.start()
-
-            stop_event.wait(poll_interval)
+        try:
+            if sio.connected:
+                sio.disconnect()
+        except Exception:
+            pass
     finally:
         _release_pid_lock()
         logger.info('YonderX Local Agent stopped.')
@@ -322,8 +469,9 @@ def cmd_run(args):
 def cmd_start(args):
     """Start the Local Agent as a detached background process independent of this terminal."""
     config = AgentConfig()
-    if not config.get('device_token'):
-        print('Not paired. Run: python agent.py pair --code <CODE> --server <URL>')
+    gd_enabled = bool((config.get('gmail_dispatch') or {}).get('enabled'))
+    if not config.get('device_token') and not gd_enabled:
+        print('Not configured. Run `python agent.py gmail-setup --owner <EMAIL>` or `python agent.py pair ...`')
         sys.exit(1)
 
     existing = _read_running_pid()
@@ -472,6 +620,91 @@ def cmd_models(args):
         print(f"  Efforts: {', '.join(a.get('supported_efforts') or [])}")
 
 
+def cmd_gmail_setup(args):
+    """Configure Gmail + Google Forms task dispatch (owner-only allowlist, HMAC secret, device & projects)."""
+    import platform
+    import secrets
+    from gmail_dispatch.allowlist import AllowlistManager
+    from gmail_dispatch.logger_jsonl import StructuredLogger
+
+    config = AgentConfig()
+    repo_root = os.path.dirname(AGENT_DIR)
+    data_dir = os.path.abspath(os.path.join(repo_root, 'data'))
+    slogger = StructuredLogger(data_dir)
+    allowlist_path = os.path.join(data_dir, 'allowlist.json')
+    allowlist = AllowlistManager(
+        allowlist_path,
+        audit_callback=lambda ev: slogger.log_event(ev.get('event_type', 'ALLOWLIST_UPDATED'), extra=ev),
+    )
+    allowlist.initialize_owner(args.owner)
+
+    gd = config.get('gmail_dispatch') or {}
+    hmac_secret = gd.get('hmac_secret') or secrets.token_hex(32)
+    device_name = args.device or gd.get('device_name') or platform.node()
+
+    projects = gd.get('registered_projects') or {}
+    for item in (args.project or []):
+        if '=' not in item:
+            print(f'Invalid --project {item!r}; use Name=AbsolutePath')
+            sys.exit(1)
+        pname, ppath = item.split('=', 1)
+        projects[pname.strip()] = os.path.abspath(ppath.strip())
+
+    gd.update({
+        'enabled': True,
+        'data_dir': data_dir,
+        'allowlist_path': allowlist_path,
+        'credentials_path': os.path.join(data_dir, 'gmail_credentials.json'),
+        'token_path': os.path.join(data_dir, 'gmail_token.json'),
+        'hmac_secret': hmac_secret,
+        'device_name': device_name,
+        'registered_projects': projects,
+        'poll_interval': args.poll_interval,
+        'expiration_seconds': 86400,
+        'notification_preference': args.notify_pref,
+    })
+    config.set('gmail_dispatch', gd)
+    config.save()
+
+    print('Gmail dispatch configured!')
+    print(f'  Owner allowlist : {allowlist_path}')
+    print(f'  Device name     : {device_name}')
+    print(f'  Poll interval   : {args.poll_interval}s')
+    print(f'  HMAC secret     : {hmac_secret}')
+    print('  (Copy this HMAC secret into Apps Script Property YONDERX_HMAC_SECRET — do not commit it.)')
+
+
+def cmd_gmail_auth(args):
+    """Run interactive OAuth 2.0 flow to authorize Gmail API access."""
+    from gmail_dispatch.gmail_client import GmailClient
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    repo_root = os.path.dirname(AGENT_DIR)
+    data_dir = os.path.abspath(gd.get('data_dir') or os.path.join(repo_root, 'data'))
+    creds_path = args.credentials or gd.get('credentials_path') or os.path.join(data_dir, 'gmail_credentials.json')
+    token_path = gd.get('token_path') or os.path.join(data_dir, 'gmail_token.json')
+
+    client = GmailClient(creds_path, token_path)
+    client.authenticate_interactive()
+    print(f'Gmail OAuth token saved to: {token_path}')
+
+
+def cmd_add_project(args):
+    """Register a local project name -> directory for Gmail task dispatch."""
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    abs_path = os.path.abspath(args.path)
+    if not os.path.isdir(abs_path):
+        print(f'Directory does not exist: {abs_path}')
+        sys.exit(1)
+    projects = gd.get('registered_projects') or {}
+    projects[args.name.strip()] = abs_path
+    gd['registered_projects'] = projects
+    config.set('gmail_dispatch', gd)
+    config.save()
+    print(f'Registered project {args.name.strip()!r} -> {abs_path}')
+
+
 def main():
     parser = argparse.ArgumentParser(prog='agent', description='YonderX Local Agent')
     sub = parser.add_subparsers(dest='command')
@@ -504,6 +737,20 @@ def main():
     sub.add_parser('install-startup', help='Auto-start Local Agent in background on Windows login')
     sub.add_parser('uninstall-startup', help='Remove Local Agent from Windows startup')
 
+    p_gsetup = sub.add_parser('gmail-setup', help='Configure Gmail + Google Forms task dispatch')
+    p_gsetup.add_argument('--owner', required=True, help='Owner Google account email for allowlist')
+    p_gsetup.add_argument('--device', help='Local device name (defaults to hostname)')
+    p_gsetup.add_argument('--project', action='append', help='Register project as Name=Path (repeatable)')
+    p_gsetup.add_argument('--poll-interval', type=int, default=30, help='Gmail polling interval in seconds (default 30)')
+    p_gsetup.add_argument('--notify-pref', choices=['all', 'important_only'], default='important_only')
+
+    p_gauth = sub.add_parser('gmail-auth', help='Authorize Gmail API OAuth 2.0 token')
+    p_gauth.add_argument('--credentials', help='Path to OAuth client_secrets JSON')
+
+    p_proj = sub.add_parser('add-project', help='Register a project name -> local directory')
+    p_proj.add_argument('--name', required=True, help='Project name (used in Google Form)')
+    p_proj.add_argument('--path', required=True, help='Absolute path to local project directory')
+
     args = parser.parse_args()
     handlers = {
         'pair': cmd_pair,
@@ -517,6 +764,9 @@ def main():
         'models': cmd_models,
         'install-startup': cmd_install_startup,
         'uninstall-startup': cmd_uninstall_startup,
+        'gmail-setup': cmd_gmail_setup,
+        'gmail-auth': cmd_gmail_auth,
+        'add-project': cmd_add_project,
     }
     fn = handlers.get(args.command)
     if fn:

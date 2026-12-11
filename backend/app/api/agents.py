@@ -41,6 +41,8 @@ def refresh_device_agents(device_id):
         cmds.append('refresh_models')
         device.pending_commands = cmds
         db.session.commit()
+    from app import socketio
+    socketio.emit('command', {'command': 'refresh_models'}, room=f'device:{device_id}')
     return jsonify({'ok': True, 'message': 'Model refresh requested'}), 202
 
 

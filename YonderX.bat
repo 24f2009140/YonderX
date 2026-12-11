@@ -1,4 +1,5 @@
 @echo off
+setlocal enabledelayedexpansion
 title YonderX Launcher
 cd /d "%~dp0"
 
@@ -23,7 +24,7 @@ REM 3. Open Web UI
 start "" "http://localhost:5000"
 
 REM 4. If not paired yet, prompt once for pairing code & main workspace folder
-if not exist "yonderx_agent.json" (
+if not exist "local_agent\yonderx_agent.json" (
     echo.
     echo First-time setup:
     echo   In the browser that just opened:
@@ -31,7 +32,7 @@ if not exist "yonderx_agent.json" (
     echo.
     set /p PAIR_CODE=Enter 8-character pairing code: 
     cd /d "%~dp0local_agent"
-    python agent.py pair --code %PAIR_CODE% --server http://localhost:5000
+    python agent.py pair --code "!PAIR_CODE!" --server http://localhost:5000
     if errorlevel 1 (
         echo Pairing failed. Re-run YonderX.bat to try again.
         pause

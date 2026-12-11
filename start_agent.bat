@@ -1,7 +1,6 @@
 @echo off
-REM YonderX Local Agent Startup Script
-REM Run this from the local_agent directory
+REM YonderX Local Agent Startup Script (detached background)
 cd /d "%~dp0local_agent"
-echo Starting YonderX Local Agent...
-python agent.py run
+echo Starting YonderX Local Agent in background...
+python agent.py start
 pause

@@ -68,6 +68,9 @@ class Device(db.Model):
             return 'revoked'
         if not self.is_paired:
             return 'unpaired'
+        from app.core.socket_events import is_device_ws_connected
+        if is_device_ws_connected(self.id):
+            return 'online'
         if self.last_heartbeat is None:
             return 'offline'
         diff = (utcnow() - self.last_heartbeat.replace(tzinfo=timezone.utc)).total_seconds()

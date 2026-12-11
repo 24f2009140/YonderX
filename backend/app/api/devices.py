@@ -250,6 +250,8 @@ def request_quota_refresh(device_id):
         cmds.append('refresh_quota')
         device.pending_commands = cmds
         db.session.commit()
+    from app import socketio
+    socketio.emit('command', {'command': 'refresh_quota'}, room=f'device:{device_id}')
     return jsonify({'ok': True, 'message': 'Quota refresh requested'}), 202
 
 

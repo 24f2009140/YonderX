@@ -110,6 +110,9 @@ def create_task():
     db.session.commit()
 
     emit_notification(user_id, 'task_accepted', f'Task "{title}" accepted', task_id=task.id)
+    if task.status == 'PENDING':
+        from app import socketio
+        socketio.emit('new_task', task.to_dict(), room=f'device:{device_id}')
     return jsonify(task.to_dict()), 201
 
 
@@ -151,6 +154,8 @@ def retry_task(task_id):
     task.status = 'PENDING'
     task.updated_at = datetime.now(timezone.utc)
     db.session.commit()
+    from app import socketio
+    socketio.emit('new_task', task.to_dict(), room=f'device:{task.selected_device_id}')
     return jsonify(task.to_dict()), 200
 
 
