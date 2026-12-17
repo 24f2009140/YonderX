@@ -29,6 +29,7 @@ class GmailTaskListener:
         get_registered_agents,
         poll_interval: int = 30,
         expiration_seconds: int = 86400,
+        execution_enabled: bool = False,
     ):
         self.gmail = gmail_client
         self.store = store
@@ -43,14 +44,16 @@ class GmailTaskListener:
         self.get_registered_agents = get_registered_agents
         self.poll_interval = max(5, int(poll_interval))
         self.expiration_seconds = int(expiration_seconds)
+        # Captured at startup: requires Local Agent restart to change
+        self.execution_enabled = bool(execution_enabled)
 
         self.local_client = LocalTaskClient(
             self.store,
             on_status_change=self._on_task_status_change,
             execution_logger=self.slogger,
         )
-        # Swap runner's client to local_client when executing email tasks
         self._exec_lock = threading.Lock()
+        self._dispatched_ids: set[str] = set()
 
     def _on_task_status_change(self, task_id: str, status: str, execution_id: str | None, kwargs: dict):
         task = self.store.get_task(task_id)
@@ -145,12 +148,14 @@ class GmailTaskListener:
             return
 
         # Persist to SQLite BEFORE labelling processed!
+        initial_status = 'PENDING' if self.execution_enabled else 'QUEUED'
         try:
             task_row = self.store.enqueue_task(
                 msg_id,
                 parsed.submitted_at.isoformat(),
                 parsed.requester,
                 validated,
+                initial_status=initial_status,
             )
         except Exception as db_err:
             # Leave Gmail message unlabelled so it remains eligible for retry!
@@ -164,14 +169,15 @@ class GmailTaskListener:
             )
             return
 
+        event_name = 'TASK_RECEIVED' if self.execution_enabled else 'TASK_QUEUED'
         self.slogger.log_event(
-            'TASK_RECEIVED',
+            event_name,
             task_id=task_row['task_id'],
             gmail_message_id=msg_id,
             requester=task_row['requester'],
             device=task_row['device'],
             project=task_row['project'],
-            status='PENDING',
+            status=initial_status,
         )
 
         # Now safe to mark Gmail message as processed
@@ -180,7 +186,7 @@ class GmailTaskListener:
         except Exception as le:
             logger.warning(f'Persisted {task_row["task_id"]} but failed to label Gmail message {msg_id}: {le}')
 
-        self.notifier.notify('TASK_RECEIVED', task=task_row)
+        self.notifier.notify(event_name, task=task_row)
 
     def poll_once(self) -> int:
         """Fetch and process any pending YonderX task messages. Returns count of messages inspected."""
@@ -190,8 +196,16 @@ class GmailTaskListener:
         return len(messages)
 
     def dispatch_pending_tasks(self):
-        """Run any PENDING tasks from SQLite via the existing TaskRunner."""
+        """Run PENDING tasks from SQLite via TaskRunner ONLY if execution_enabled is True."""
+        if not self.execution_enabled:
+            return
+        self.store.promote_queued_to_pending()
         for row in self.store.get_pending_tasks():
+            tid = row['task_id']
+            with self._exec_lock:
+                if tid in self._dispatched_ids:
+                    continue
+                self._dispatched_ids.add(tid)
             runner_task = self.local_client.to_runner_task(row)
             threading.Thread(
                 target=self._run_with_local_client,
@@ -207,8 +221,9 @@ class GmailTaskListener:
 
     def run_loop(self, stop_event: threading.Event):
         """Main polling loop integrated with Local Agent stop_event, with bounded backoff."""
-        logger.info(f'Gmail Task Listener started (poll interval: {self.poll_interval}s).')
-        # Recover any PENDING tasks persisted before a restart
+        mode_str = 'EXECUTION ENABLED' if self.execution_enabled else 'QUEUE-ONLY (execution disabled)'
+        logger.info(f'Gmail Task Listener started ({mode_str}, poll interval: {self.poll_interval}s).')
+        # Recover any PENDING/QUEUED tasks persisted before a restart (only executes if execution_enabled=True)
         self.dispatch_pending_tasks()
 
         backoff = 0

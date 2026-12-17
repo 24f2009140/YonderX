@@ -161,7 +161,7 @@ def test_allowlist_checks(tmp_path):
 
 def _local_ctx(tmp_path):
     proj_dir = tmp_path / 'Coding' / 'Placement-Portal'
-    proj_dir.mkdir(parents=True)
+    proj_dir.mkdir(parents=True, exist_ok=True)
     return {
         'local_device_name': 'HOME-PC',
         'registered_projects': {'Placement-Portal': str(proj_dir)},
@@ -209,7 +209,7 @@ def test_unregistered_device_project_agent_model_mode_rejected(tmp_path):
 
 # ── SQLite Persistence, Deduplication & Listener Tests ───────────────────────
 
-def _build_listener(tmp_path, mock_gmail=None, store=None, pref='all'):
+def _build_listener(tmp_path, mock_gmail=None, store=None, pref='all', execution_enabled=True):
     ctx = _local_ctx(tmp_path)
     slogger = StructuredLogger(str(tmp_path / 'data'))
     store = store or LocalTaskStore(str(tmp_path / 'data' / 'yonderx.db'))
@@ -234,6 +234,7 @@ def _build_listener(tmp_path, mock_gmail=None, store=None, pref='all'):
         workspace_roots=ctx['workspace_roots'],
         get_registered_agents=lambda: ctx['registered_agents'],
         poll_interval=30,
+        execution_enabled=execution_enabled,
     )
     return listener, store, gmail, slogger
 
@@ -360,3 +361,69 @@ def test_notification_permissions_dedup_and_failure_isolation(tmp_path):
     gmail.send_email.reset_mock()
     assert listener.notifier.notify('TASK_FAILED', task=task, error_summary='err') is False
     gmail.send_email.assert_not_called()
+
+
+# ── Queue-Only Mode & Explicit Registration Tests ────────────────────────────
+
+def test_queue_only_mode_never_executes_even_after_restart(tmp_path, monkeypatch):
+    import threading
+    import core.runner as runner_mod
+
+    run_calls = []
+    monkeypatch.setattr(runner_mod.TaskRunner, 'run_task', lambda self, task: run_calls.append(task))
+
+    # Default execution_enabled=False
+    listener, store, gmail, _ = _build_listener(tmp_path, pref='all', execution_enabled=False)
+    assert listener.execution_enabled is False
+
+    subj, body, tid = _make_signed_email()
+    listener.process_message({'id': 'gm-q1', 'subject': subj, 'body': body})
+
+    # Persisted as QUEUED, labelled processed, receipt email sent, TaskRunner NEVER called
+    assert store.get_task(tid)['status'] == 'QUEUED'
+    gmail.apply_label.assert_called_with('gm-q1', LABEL_PROCESSED)
+    assert gmail.send_email.call_count == 1
+    assert 'QUEUED' in gmail.send_email.call_args[0][1]
+
+    listener.dispatch_pending_tasks()
+    assert run_calls == []
+
+    # Simulate Local Agent restart with execution_enabled still False
+    reopened_store = LocalTaskStore(str(tmp_path / 'data' / 'yonderx.db'))
+    listener2, _, _, _ = _build_listener(tmp_path, mock_gmail=gmail, store=reopened_store, execution_enabled=False)
+    stop = threading.Event()
+    stop.set()
+    listener2.run_loop(stop)
+    assert reopened_store.get_task(tid)['status'] == 'QUEUED'
+    assert run_calls == []
+
+
+def test_enabling_execution_dispatches_queued_tasks_exactly_once(tmp_path, monkeypatch):
+    import time
+    import core.runner as runner_mod
+
+    run_calls = []
+    monkeypatch.setattr(runner_mod.TaskRunner, 'run_task', lambda self, task: run_calls.append(task['id']))
+
+    # 1. Enqueue in queue-only mode
+    listener_q, store, gmail, _ = _build_listener(tmp_path, execution_enabled=False)
+    subj, body, tid = _make_signed_email()
+    listener_q.process_message({'id': 'gm-q2', 'subject': subj, 'body': body})
+    assert store.get_task(tid)['status'] == 'QUEUED'
+    assert run_calls == []
+
+    # 2. Restart with execution_enabled=True -> promotes QUEUED to PENDING and dispatches once
+    listener_exec, _, _, _ = _build_listener(tmp_path, mock_gmail=gmail, store=store, execution_enabled=True)
+    listener_exec.dispatch_pending_tasks()
+    listener_exec.dispatch_pending_tasks()  # calling twice must NOT dispatch twice
+    time.sleep(0.2)
+    assert run_calls == [tid]
+
+
+def test_discovered_agent_not_automatically_registered(tmp_path):
+    ctx = _local_ctx(tmp_path)
+    ctx['registered_agents'][0]['is_registered'] = False  # discovered on disk, NOT explicitly registered
+    subj, body, _ = _make_signed_email()
+    parsed = parse_and_verify_email(subj, body, HMAC_SECRET)
+    with pytest.raises(ValidationError, match='Unregistered or unsupported agent'):
+        validate_task_locally(parsed, **ctx)

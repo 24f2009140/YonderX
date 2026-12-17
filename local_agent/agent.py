@@ -271,10 +271,13 @@ def _build_gmail_listener(config: AgentConfig, runner: TaskRunner):
     registered_projects = gd.get('registered_projects') or {}
     workspace_roots = config.get('workspace_roots') or []
 
+    allowed_agents = {x.strip().lower() for x in (gd.get('registered_agents') or []) if x and x.strip()}
+
     def _get_agents():
         agents = discover_agents(config=config)
         for a in agents:
-            a['is_registered'] = True
+            prov = (a.get('provider') or '').strip().lower()
+            a['is_registered'] = prov in allowed_agents
         return agents
 
     return GmailTaskListener(
@@ -291,6 +294,7 @@ def _build_gmail_listener(config: AgentConfig, runner: TaskRunner):
         get_registered_agents=_get_agents,
         poll_interval=int(gd.get('poll_interval', 30)),
         expiration_seconds=int(gd.get('expiration_seconds', 86400)),
+        execution_enabled=bool(gd.get('execution_enabled', False)),
     )
 
 
@@ -652,6 +656,7 @@ def cmd_gmail_setup(args):
 
     gd.update({
         'enabled': True,
+        'execution_enabled': False,
         'data_dir': data_dir,
         'allowlist_path': allowlist_path,
         'credentials_path': os.path.join(data_dir, 'gmail_credentials.json'),
@@ -659,6 +664,7 @@ def cmd_gmail_setup(args):
         'hmac_secret': hmac_secret,
         'device_name': device_name,
         'registered_projects': projects,
+        'registered_agents': gd.get('registered_agents') or [],
         'poll_interval': args.poll_interval,
         'expiration_seconds': 86400,
         'notification_preference': args.notify_pref,
@@ -666,11 +672,13 @@ def cmd_gmail_setup(args):
     config.set('gmail_dispatch', gd)
     config.save()
 
-    print('Gmail dispatch configured!')
-    print(f'  Owner allowlist : {allowlist_path}')
-    print(f'  Device name     : {device_name}')
-    print(f'  Poll interval   : {args.poll_interval}s')
-    print(f'  HMAC secret     : {hmac_secret}')
+    print('Gmail dispatch configured (queue-only mode: execution_enabled=false)!')
+    print(f'  Owner allowlist   : {allowlist_path}')
+    print(f'  Device name       : {device_name}')
+    print(f'  Registered agents : {gd["registered_agents"] or ["(none — run register-agent)"]}')
+    print(f'  Poll interval     : {args.poll_interval}s')
+    print(f'  Execution enabled : {gd["execution_enabled"]}')
+    print(f'  HMAC secret       : {hmac_secret}')
     print('  (Copy this HMAC secret into Apps Script Property YONDERX_HMAC_SECRET — do not commit it.)')
 
 
@@ -703,6 +711,95 @@ def cmd_add_project(args):
     config.set('gmail_dispatch', gd)
     config.save()
     print(f'Registered project {args.name.strip()!r} -> {abs_path}')
+
+
+def cmd_gmail_queue(args):
+    """List queued and pending tasks from the local SQLite store."""
+    from gmail_dispatch.store import LocalTaskStore
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    repo_root = os.path.dirname(AGENT_DIR)
+    data_dir = os.path.abspath(gd.get('data_dir') or os.path.join(repo_root, 'data'))
+    db_path = os.path.join(data_dir, 'yonderx.db')
+    if not os.path.exists(db_path):
+        print('No queued tasks (database not initialized yet).')
+        return
+    store = LocalTaskStore(db_path)
+    tasks = store.list_queued_tasks()
+    if not tasks:
+        print('No queued tasks.')
+        return
+    print(f'Queued tasks ({len(tasks)}):')
+    for t in tasks:
+        print(
+            f"  [{t['status']}] {t['task_id']} | {t['title']} | "
+            f"requester={t['requester']} | device={t['device']} | "
+            f"project={t['project']} | submitted={t['submitted_at']}"
+        )
+
+
+def cmd_gmail_enable_execution(args):
+    """Explicitly enable local execution of Gmail-dispatched tasks after confirmation."""
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    if not gd.get('enabled'):
+        print('Gmail dispatch is not configured. Run `python agent.py gmail-setup --owner <EMAIL>` first.')
+        sys.exit(1)
+    if gd.get('execution_enabled'):
+        print('execution_enabled is already true.')
+        return
+
+    if not getattr(args, 'yes', False):
+        print('WARNING: Enabling execution allows validated email tasks to run coding agents on this computer.')
+        ans = input('Type ENABLE to confirm: ').strip()
+        if ans != 'ENABLE':
+            print('Aborted. execution_enabled remains false.')
+            return
+
+    gd['execution_enabled'] = True
+    config.set('gmail_dispatch', gd)
+    config.save()
+    print('execution_enabled set to true.')
+    print('Restart the Local Agent for this change to take effect: python agent.py restart')
+
+
+def cmd_gmail_disable_execution(args):
+    """Disable local execution of Gmail-dispatched tasks (revert to queue-only mode)."""
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    gd['execution_enabled'] = False
+    config.set('gmail_dispatch', gd)
+    config.save()
+    print('execution_enabled set to false (queue-only mode).')
+    print('Restart the Local Agent for this change to take effect: python agent.py restart')
+
+
+def cmd_register_agent(args):
+    """Explicitly register a coding agent provider for email-dispatched execution."""
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    reg = [x.strip().lower() for x in (gd.get('registered_agents') or []) if x and x.strip()]
+    prov = args.provider.strip().lower()
+    if prov not in reg:
+        reg.append(prov)
+    gd['registered_agents'] = reg
+    config.set('gmail_dispatch', gd)
+    config.save()
+    print(f'Registered agent {prov!r} for email dispatch: {reg}')
+    print('Restart the Local Agent if it is currently running.')
+
+
+def cmd_unregister_agent(args):
+    """Remove a coding agent provider from email-dispatched execution."""
+    config = AgentConfig()
+    gd = config.get('gmail_dispatch') or {}
+    prov = args.provider.strip().lower()
+    reg = [x.strip().lower() for x in (gd.get('registered_agents') or []) if x and x.strip().lower() != prov]
+    gd['registered_agents'] = reg
+    config.set('gmail_dispatch', gd)
+    config.save()
+    print(f'Unregistered agent {prov!r}. Registered agents: {reg}')
+    print('Restart the Local Agent if it is currently running.')
 
 
 def main():
@@ -751,6 +848,19 @@ def main():
     p_proj.add_argument('--name', required=True, help='Project name (used in Google Form)')
     p_proj.add_argument('--path', required=True, help='Absolute path to local project directory')
 
+    sub.add_parser('gmail-queue', help='List queued Gmail-dispatched tasks')
+
+    p_en = sub.add_parser('gmail-enable-execution', help='Enable local execution of queued Gmail tasks (requires confirmation)')
+    p_en.add_argument('--yes', action='store_true', help='Skip interactive confirmation (for automated scripts)')
+
+    sub.add_parser('gmail-disable-execution', help='Switch Gmail dispatch back to queue-only mode')
+
+    p_rega = sub.add_parser('register-agent', help='Explicitly register an agent provider for email dispatch')
+    p_rega.add_argument('--provider', required=True, help='Provider ID (e.g. antigravity)')
+
+    p_unrega = sub.add_parser('unregister-agent', help='Unregister an agent provider from email dispatch')
+    p_unrega.add_argument('--provider', required=True, help='Provider ID (e.g. antigravity)')
+
     args = parser.parse_args()
     handlers = {
         'pair': cmd_pair,
@@ -767,6 +877,11 @@ def main():
         'gmail-setup': cmd_gmail_setup,
         'gmail-auth': cmd_gmail_auth,
         'add-project': cmd_add_project,
+        'gmail-queue': cmd_gmail_queue,
+        'gmail-enable-execution': cmd_gmail_enable_execution,
+        'gmail-disable-execution': cmd_gmail_disable_execution,
+        'register-agent': cmd_register_agent,
+        'unregister-agent': cmd_unregister_agent,
     }
     fn = handlers.get(args.command)
     if fn:

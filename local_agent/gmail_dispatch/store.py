@@ -68,7 +68,15 @@ CREATE TABLE IF NOT EXISTS email_notifications (
     task_id TEXT NOT NULL,
     event_type TEXT NOT NULL,
     recipient TEXT NOT NULL,
-    sent_at TEXT NOT NULL,
+    subject TEXT,
+    text_body TEXT,
+    html_body TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT,
     UNIQUE(task_id, event_type)
 );
 """
@@ -93,6 +101,20 @@ class LocalTaskStore:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA_SQL)
+                # Ensure new notification columns exist if upgrading an older DB
+                cols = {r['name'] for r in conn.execute('PRAGMA table_info(email_notifications)').fetchall()}
+                for col_name, col_def in [
+                    ('subject', 'TEXT'),
+                    ('text_body', 'TEXT'),
+                    ('html_body', 'TEXT'),
+                    ('status', "TEXT NOT NULL DEFAULT 'PENDING'"),
+                    ('attempt_count', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('last_error', 'TEXT'),
+                    ('created_at', "TEXT NOT NULL DEFAULT ''"),
+                    ('updated_at', "TEXT NOT NULL DEFAULT ''"),
+                ]:
+                    if col_name not in cols:
+                        conn.execute(f'ALTER TABLE email_notifications ADD COLUMN {col_name} {col_def}')
             finally:
                 conn.close()
 
@@ -108,7 +130,15 @@ class LocalTaskStore:
             finally:
                 conn.close()
 
-    def enqueue_task(self, gmail_message_id: str, submitted_at: str, requester: str, validated) -> dict:
+    def enqueue_task(
+        self,
+        gmail_message_id: str,
+        submitted_at: str,
+        requester: str,
+        validated,
+        *,
+        initial_status: str = 'PENDING',
+    ) -> dict:
         """Persist a validated task in SQLite atomically. Raises sqlite3.IntegrityError on duplicate."""
         now = _utcnow()
         with self._lock:
@@ -123,7 +153,7 @@ class LocalTaskStore:
                         device, project, project_path, agent, executable_path,
                         model, effort, execution_mode, priority,
                         status, validation_result, attempt_count, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'valid', 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid', 0, ?, ?)
                     """,
                     (
                         validated.task_id, gmail_message_id, submitted_at, requester,
@@ -131,7 +161,7 @@ class LocalTaskStore:
                         validated.device_name, validated.project_name, validated.project_path,
                         validated.agent_provider, validated.executable_path,
                         validated.model, validated.effort, validated.execution_mode, validated.priority,
-                        now, now,
+                        initial_status, now, now,
                     ),
                 )
                 conn.execute('COMMIT')
@@ -151,6 +181,38 @@ class LocalTaskStore:
                     "SELECT * FROM email_tasks WHERE status = 'PENDING' ORDER BY created_at ASC"
                 ).fetchall()
                 return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def list_queued_tasks(self) -> list[dict]:
+        """Return tasks in QUEUED or PENDING state ordered by submission/creation time."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM email_tasks WHERE status IN ('QUEUED', 'PENDING') ORDER BY created_at ASC"
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def promote_queued_to_pending(self) -> int:
+        """Promote QUEUED tasks to PENDING when execution is enabled. Returns count promoted."""
+        now = _utcnow()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                cur = conn.execute(
+                    "UPDATE email_tasks SET status = 'PENDING', updated_at = ? WHERE status = 'QUEUED'",
+                    (now,),
+                )
+                count = cur.rowcount
+                conn.execute('COMMIT')
+                return count
+            except Exception:
+                conn.execute('ROLLBACK')
+                raise
             finally:
                 conn.close()
 
@@ -285,31 +347,186 @@ class LocalTaskStore:
             finally:
                 conn.close()
 
-    def record_notification_sent(self, task_id: str, event_type: str, recipient: str) -> bool:
-        """Returns True if newly recorded, False if already sent (deduplication)."""
+    def recover_on_startup(self, *, execution_enabled: bool) -> dict:
+        """
+        Transactionally recover interrupted tasks on startup:
+        - CLAIMED where execution demonstrably never started (started_at IS NULL):
+          mark attempt CANCELLED and reset task to PENDING (if execution_enabled) or QUEUED.
+        - RUNNING (ambiguous interruption):
+          NEVER auto-re-execute; mark task and active execution as REVIEW for manual inspection.
+        """
+        now = _utcnow()
+        reset_status = 'PENDING' if execution_enabled else 'QUEUED'
+        recovered_claimed = []
+        flagged_review = []
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+
+                # 1. Recover abandoned CLAIMED tasks whose execution never started
+                claimed_rows = conn.execute(
+                    "SELECT task_id FROM email_tasks WHERE status = 'CLAIMED'"
+                ).fetchall()
+                for crow in claimed_rows:
+                    tid = crow['task_id']
+                    running_exec = conn.execute(
+                        "SELECT 1 FROM email_task_executions WHERE task_id = ? AND started_at IS NOT NULL AND status = 'RUNNING' LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if running_exec:
+                        # Ambiguous: an execution actually started
+                        conn.execute(
+                            "UPDATE email_tasks SET status = 'REVIEW', updated_at = ?, error_details = ? WHERE task_id = ?",
+                            (now, 'Interrupted while execution was RUNNING; requires manual review.', tid),
+                        )
+                        conn.execute(
+                            "UPDATE email_task_executions SET status = 'REVIEW', completed_at = ?, error_message = ? WHERE task_id = ? AND status = 'RUNNING'",
+                            (now, 'Interrupted while RUNNING; requires manual review.', tid),
+                        )
+                        flagged_review.append(tid)
+                    else:
+                        conn.execute(
+                            "UPDATE email_task_executions SET status = 'CANCELLED', completed_at = ?, error_message = ? WHERE task_id = ? AND status = 'CLAIMED' AND started_at IS NULL",
+                            (now, 'Recovered abandoned CLAIMED attempt before execution started.', tid),
+                        )
+                        conn.execute(
+                            'UPDATE email_tasks SET status = ?, updated_at = ? WHERE task_id = ?',
+                            (reset_status, now, tid),
+                        )
+                        recovered_claimed.append(tid)
+
+                # 2. Flag interrupted RUNNING tasks for manual review (never auto-re-execute)
+                running_rows = conn.execute(
+                    "SELECT task_id FROM email_tasks WHERE status = 'RUNNING'"
+                ).fetchall()
+                for rrow in running_rows:
+                    tid = rrow['task_id']
+                    conn.execute(
+                        "UPDATE email_tasks SET status = 'REVIEW', updated_at = ?, error_details = ? WHERE task_id = ?",
+                        (now, 'Interrupted while RUNNING; requires manual review.', tid),
+                    )
+                    conn.execute(
+                        "UPDATE email_task_executions SET status = 'REVIEW', completed_at = ?, error_message = ? WHERE task_id = ? AND status = 'RUNNING'",
+                        (now, 'Interrupted while RUNNING; requires manual review.', tid),
+                    )
+                    flagged_review.append(tid)
+
+                conn.execute('COMMIT')
+                return {'recovered_claimed': recovered_claimed, 'flagged_review': flagged_review}
+            except Exception:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+
+    def create_or_get_notification(
+        self,
+        task_id: str,
+        event_type: str,
+        recipient: str,
+        subject: str,
+        text_body: str,
+        html_body: str,
+        *,
+        max_attempts: int = 5,
+    ) -> tuple[dict, bool]:
+        """
+        Persist notification in PENDING state before sending.
+        Returns (row, should_send). Never marks SENT until Gmail API confirms delivery.
+        """
+        now = _utcnow()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                existing = conn.execute(
+                    'SELECT * FROM email_notifications WHERE task_id = ? AND event_type = ?',
+                    (task_id, event_type),
+                ).fetchone()
+                if existing:
+                    row = dict(existing)
+                    should_send = (
+                        row['status'] in ('PENDING', 'FAILED')
+                        and int(row['attempt_count']) < max_attempts
+                    )
+                    conn.execute('COMMIT')
+                    return row, should_send
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO email_notifications (
+                        task_id, event_type, recipient, subject, text_body, html_body,
+                        status, attempt_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)
+                    """,
+                    (task_id, event_type, recipient, subject, text_body, html_body, now, now),
+                )
+                row = dict(conn.execute('SELECT * FROM email_notifications WHERE id = ?', (cur.lastrowid,)).fetchone())
+                conn.execute('COMMIT')
+                return row, True
+            except Exception:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+
+    def mark_notification_sent(self, notif_id: int):
         now = _utcnow()
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute(
-                    'INSERT INTO email_notifications (task_id, event_type, recipient, sent_at) VALUES (?, ?, ?, ?)',
-                    (task_id, event_type, recipient, now),
+                    """
+                    UPDATE email_notifications
+                    SET status = 'SENT', attempt_count = attempt_count + 1,
+                        sent_at = ?, updated_at = ?, last_error = NULL
+                    WHERE id = ?
+                    """,
+                    (now, now, notif_id),
                 )
-                return True
-            except sqlite3.IntegrityError:
-                return False
             finally:
                 conn.close()
 
-    def has_notification_been_sent(self, task_id: str, event_type: str) -> bool:
+    def mark_notification_failed(self, notif_id: int, error: str):
+        now = _utcnow()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE email_notifications
+                    SET status = 'FAILED', attempt_count = attempt_count + 1,
+                        last_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (str(error), now, notif_id),
+                )
+            finally:
+                conn.close()
+
+    def get_retryable_notifications(self, max_attempts: int = 5) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM email_notifications WHERE status IN ('PENDING', 'FAILED') AND attempt_count < ? ORDER BY id ASC",
+                    (max_attempts,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_notification(self, task_id: str, event_type: str) -> dict | None:
         with self._lock:
             conn = self._connect()
             try:
                 row = conn.execute(
-                    'SELECT 1 FROM email_notifications WHERE task_id = ? AND event_type = ? LIMIT 1',
+                    'SELECT * FROM email_notifications WHERE task_id = ? AND event_type = ?',
                     (task_id, event_type),
                 ).fetchone()
-                return row is not None
+                return dict(row) if row else None
             finally:
                 conn.close()
 
